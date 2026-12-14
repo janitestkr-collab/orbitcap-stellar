@@ -1,0 +1,35 @@
+{
+  "name": "orbitcap",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.10"
+  },
+  "scripts": {
+    "demo:judge": "node scripts/demo-judge.mjs",
+    "deploy:testnet": "node scripts/deploy.mjs",
+    "api": "node apps/api/server.ts",
+    "web:dev": "npm --prefix apps/web run dev",
+    "web:build": "npm --prefix apps/web run build",
+    "typecheck": "tsc --noEmit --strict --skipLibCheck --module nodenext --target es2023 --allowImportingTsExtensions apps/api/server.ts"
+  },
+  "dependencies": {
+    "@stellar/mpp": "0.7.1",
+    "@stellar/stellar-sdk": "^17.5.0",
+    "mppx": "0.6.31",
+    "smart-account-kit": "0.11.1",
+    "viem": "2.51.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "@stellar/mpp": {
+      "@stellar/stellar-sdk": "$@stellar/stellar-sdk"
+    },
+    "viem": {
+      "mppx": "$mppx"
+    }
+  }
+}

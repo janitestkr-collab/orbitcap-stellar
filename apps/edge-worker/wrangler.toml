@@ -1,0 +1,14 @@
+name = "orbitcap"
+main = "worker.mjs"
+compatibility_date = "2026-03-01"
+
+assets = { directory = "../web/dist", binding = "ASSETS", not_found_handling = "single-page-application", run_worker_first = ["/api/*"] }
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[vars]
+SOROBAN_RPC_URL = "https://soroban-testnet.stellar.org"

@@ -1,0 +1,163 @@
+import {createServer,type ServerResponse} from 'node:http'
+import {existsSync,readFileSync,statSync} from 'node:fs'
+import {extname,resolve,sep} from 'node:path'
+import {fileURLToPath,pathToFileURL} from 'node:url'
+import {Address,Contract,Keypair,scValToNative} from '@stellar/stellar-sdk'
+import {merchant} from '../../packages/mpp-adapter/merchant.ts'
+import {OrbitCapMppAdapter,errorCode,errors} from '../../packages/mpp-adapter/adapter.ts'
+import {addr,amount,encodeConfig,invoke,link,ruleArgs,server,state,view,type Deployment} from '../../packages/mpp-adapter/network.ts'
+
+export const json=(v:unknown)=>JSON.stringify(v,(_,x)=>typeof x==='bigint'?String(x):x,2)
+const file=new URL('../../deployments/testnet.json',import.meta.url)
+const keys=new URL('../../scripts/.keys/testnet.json',import.meta.url)
+const distDir=resolve(fileURLToPath(new URL('../web/dist',import.meta.url)))
+const SECURITY_HEADERS:Record<string,string>={
+  'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://soroban-testnet.stellar.org; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+  'X-Content-Type-Options':'nosniff',
+  'Referrer-Policy':'strict-origin-when-cross-origin',
+  'X-Frame-Options':'DENY',
+}
+const MIME:Record<string,string>={
+  '.html':'text/html; charset=utf-8',
+  '.js':'application/javascript; charset=utf-8',
+  '.mjs':'application/javascript; charset=utf-8',
+  '.css':'text/css; charset=utf-8',
+  '.svg':'image/svg+xml',
+  '.json':'application/json; charset=utf-8',
+  '.png':'image/png',
+  '.ico':'image/x-icon',
+  '.woff2':'font/woff2',
+}
+function applySecurityHeaders(res:ServerResponse){
+  for(const [k,v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k,v)
+}
+function serveStatic(pathname:string,res:ServerResponse){
+  const indexFile=resolve(distDir,'index.html')
+  if(!existsSync(indexFile)) return false
+  let rel=pathname==='/'?'index.html':pathname.replace(/^\/+/,'')
+  try { rel=decodeURIComponent(rel) } catch { return false }
+  const candidate=resolve(distDir,rel)
+  if(candidate!==distDir&&!candidate.startsWith(distDir+sep)) return false
+  let target=candidate
+  if(!existsSync(target)||statSync(target).isDirectory()){
+    if(extname(rel)) return false
+    target=indexFile
+  }
+  const ext=extname(target).toLowerCase()
+  const isAsset=target.startsWith(resolve(distDir,'assets')+sep)
+  res.writeHead(200,{
+    'Content-Type':MIME[ext]??'application/octet-stream',
+    'Cache-Control':isAsset?'public, max-age=31536000, immutable':'no-cache',
+  })
+  res.end(readFileSync(target))
+  return true
+}
+export function loadDemo(){
+  const d:Deployment=JSON.parse(readFileSync(file,'utf8'))
+  const {cfo,agent}=JSON.parse(readFileSync(keys,'utf8'))
+  return {d,cfo:Keypair.fromSecret(cfo),agent:Keypair.fromSecret(agent)}
+}
+function stroops(value:unknown) {
+  if(typeof value!=='string'||!/^\d{1,18}$/.test(value)||BigInt(value)<1n) throw Error('Expected positive stroop string')
+  return BigInt(value).toString()
+}
+async function events(d:Deployment) {
+  const latest=await server.getLatestLedger()
+  const result=await server.getEvents({filters:[{type:'contract',contractIds:[d.policy]}],
+    startLedger:Math.max(latest.sequence-10000,1),limit:1000})
+  return result.events.map(e=>({
+    type:scValToNative(e.topic[0]),account:scValToNative(e.topic[1]),ruleId:scValToNative(e.topic[2]),
+    ledger:e.ledger,time:e.ledgerClosedAt,hash:e.txHash,url:link(e.txHash),data:scValToNative(e.value)
+  })).filter(e=>e.account===d.account&&e.ruleId===d.ruleId).reverse()
+}
+export async function start(port=8787) {
+  const {d,cfo,agent}=loadDemo()
+  const adapter=new OrbitCapMppAdapter(d,{cfo,agent})
+  const oracle=merchant(d)
+  let busy=false
+  let base=''
+  const history:unknown[]=[]
+  const app=createServer(async(req,res)=>{
+    const pathname=req.url?.split('?')[0]??'/'
+    const route=req.method+' '+pathname
+    applySecurityHeaders(res)
+    const reply=(value:unknown,status=200)=>{
+      res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'})
+      res.end(json(value))
+    }
+    let locked=false
+    try {
+      const origin=req.headers.origin
+      if(!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host??'')||
+         (origin&&!/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin))) return reply({error:'Loopback only'},403)
+      if(origin) res.setHeader('Access-Control-Allow-Origin',origin)
+      if(req.method==='OPTIONS'){
+        res.setHeader('Access-Control-Allow-Headers','Content-Type,Authorization')
+        res.setHeader('Access-Control-Allow-Methods','GET,POST,PUT')
+        return res.writeHead(204).end()
+      }
+      if(route==='GET /api/health') return reply({ok:true,mode:'signed',network:'testnet',account:d.account,policy:d.policy})
+      if(route==='GET /api/state') return reply({...await state(d),mode:'signed'})
+      if(route==='GET /api/events') return reply({events:await events(d),attempts:history,proofs:d.proofs})
+      if(route==='GET /api/mpp/oracle-quote'){
+        const out=await oracle(req.headers.authorization)
+        res.writeHead(out.status,{...Object.fromEntries(out.headers),'Cache-Control':'no-store'})
+        return res.end(await out.text())
+      }
+      if(req.method==='GET'&&!pathname.startsWith('/api/')){
+        if(serveStatic(pathname,res)) return
+      }
+      if(!['POST /api/charge','POST /api/freeze','POST /api/unfreeze','POST /api/preview','PUT /api/policy'].includes(route))
+        return reply({error:'Unknown route'},404)
+      if(req.headers['content-type']?.split(';')[0]!=='application/json') return reply({error:'JSON required'},415)
+      let raw=''
+      for await(const chunk of req){
+        raw+=chunk
+        if(raw.length>8192) return reply({error:'Body too large'},413)
+      }
+      const body=JSON.parse(raw||'{}')
+      if(route==='POST /api/preview'){
+        const result=await view(d,d.policy,'preview',...ruleArgs(d),addr(body.merchant),amount(stroops(body.amount)))
+        return reply({status:'ALLOWED',remaining:result.value,ledger:result.ledger,mode:'preview'})
+      }
+      if(busy) return reply({error:'Settlement already in progress'},409)
+      locked=busy=true
+      if(route==='POST /api/charge'){
+        if(!['allowed','rogue','over'].includes(body.scenario)) return reply({error:'Invalid scenario'},400)
+        const proof=await adapter.execute(base+'/api/mpp/oracle-quote',body.scenario)
+        history.unshift(proof)
+        if(history.length>64) history.pop()
+        return reply(proof)
+      }
+      if(route==='PUT /api/policy'){
+        const {allowed_merchants}=body
+        const max_per_tx=stroops(body.max_per_tx),rolling_limit=stroops(body.rolling_limit)
+        if(!Array.isArray(allowed_merchants)||allowed_merchants.length>32||
+          allowed_merchants.some(x=>typeof x!=='string'||!/^[GCMW]/.test(x)||new Address(x).toString()!==x)||
+          BigInt(max_per_tx)>BigInt(rolling_limit)) return reply({error:'Invalid allowance'},400)
+        const current=await state(d)
+        const config=encodeConfig({...current.config,allowed_merchants,max_per_tx,rolling_limit})
+        return reply(await invoke(cfo,new Contract(d.policy).call('update_policy',...ruleArgs(d),config)))
+      }
+      return reply(await adapter.toggle(route==='POST /api/freeze'))
+    } catch(e){
+      const message=e instanceof Error?e.message:'Request failed'
+      const code=errorCode(message)
+      if(code&&route==='POST /api/preview') return reply({status:'BLOCKED',code,error:errors[code],mode:'preview'})
+      console.error(route,message.slice(0,320))
+      return reply({error:code?errors[code]:'Request failed. Check input and Testnet availability.',code},
+        route==='GET /api/mpp/oracle-quote'?401:400)
+    } finally {
+      if(locked) busy=false
+    }
+  })
+  await new Promise<void>((resolve,reject)=>app.once('error',reject).listen(port,'127.0.0.1',resolve))
+  const address=app.address()
+  if(!address||typeof address==='string') throw Error('No listening address')
+  base='http://127.0.0.1:'+address.port
+  return {app,base}
+}
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
+  const {base}=await start(Number(process.env.PORT??8787))
+  console.log('OrbitCap Testnet API',base)
+}

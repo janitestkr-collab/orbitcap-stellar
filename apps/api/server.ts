@@ -8,8 +8,8 @@ import {OrbitCapMppAdapter,errorCode,errors} from '../../packages/mpp-adapter/ad
 import {addr,amount,encodeConfig,invoke,link,ruleArgs,server,state,view,type Deployment} from '../../packages/mpp-adapter/network.ts'
 
 export const json=(v:unknown)=>JSON.stringify(v,(_,x)=>typeof x==='bigint'?String(x):x,2)
-const file=new URL('../../deployments/testnet.json',import.meta.url)
-const keys=new URL('../../scripts/.keys/testnet.json',import.meta.url)
+const defaultManifestPath=fileURLToPath(new URL('../../deployments/testnet.json',import.meta.url))
+const defaultKeysPath=fileURLToPath(new URL('../../scripts/.keys/testnet.json',import.meta.url))
 const distDir=resolve(fileURLToPath(new URL('../web/dist',import.meta.url)))
 const SECURITY_HEADERS:Record<string,string>={
   'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://soroban-testnet.stellar.org; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
@@ -27,6 +27,10 @@ const MIME:Record<string,string>={
   '.png':'image/png',
   '.ico':'image/x-icon',
   '.woff2':'font/woff2',
+}
+export interface StartOptions {
+  manifestPath?: string
+  keysPath?: string
 }
 function applySecurityHeaders(res:ServerResponse){
   for(const [k,v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k,v)
@@ -52,12 +56,17 @@ function serveStatic(pathname:string,res:ServerResponse){
   res.end(readFileSync(target))
   return true
 }
-export function loadDemo(){
-  const d:Deployment=JSON.parse(readFileSync(file,'utf8'))
-  const {cfo,agent}=JSON.parse(readFileSync(keys,'utf8'))
-  return {d,cfo:Keypair.fromSecret(cfo),agent:Keypair.fromSecret(agent)}
+export function loadDemo(opts:StartOptions={}){
+  const manifestFile=resolve(opts.manifestPath??process.env.ORBITCAP_MANIFEST??defaultManifestPath)
+  const keysFile=resolve(opts.keysPath??process.env.ORBITCAP_KEYS??defaultKeysPath)
+  const d:Deployment=JSON.parse(readFileSync(manifestFile,'utf8'))
+  if(!existsSync(keysFile)){
+    return {d,cfo:null as Keypair|null,agent:null as Keypair|null,signingEnabled:false}
+  }
+  const {cfo,agent}=JSON.parse(readFileSync(keysFile,'utf8'))
+  return {d,cfo:Keypair.fromSecret(cfo),agent:Keypair.fromSecret(agent),signingEnabled:true}
 }
-function stroops(value:unknown) {
+export function stroops(value:unknown) {
   if(typeof value!=='string'||!/^\d{1,18}$/.test(value)||BigInt(value)<1n) throw Error('Expected positive stroop string')
   return BigInt(value).toString()
 }
@@ -70,9 +79,10 @@ async function events(d:Deployment) {
     ledger:e.ledger,time:e.ledgerClosedAt,hash:e.txHash,url:link(e.txHash),data:scValToNative(e.value)
   })).filter(e=>e.account===d.account&&e.ruleId===d.ruleId).reverse()
 }
-export async function start(port=8787) {
-  const {d,cfo,agent}=loadDemo()
-  const adapter=new OrbitCapMppAdapter(d,{cfo,agent})
+export async function start(port=8787,opts:StartOptions={}) {
+  const {d,cfo,agent,signingEnabled}=loadDemo(opts)
+  const mode=signingEnabled?'signed':'edge-rpc'
+  const adapter=signingEnabled&&cfo&&agent?new OrbitCapMppAdapter(d,{cfo,agent}):null
   const oracle=merchant(d)
   let busy=false
   let base=''
@@ -96,8 +106,8 @@ export async function start(port=8787) {
         res.setHeader('Access-Control-Allow-Methods','GET,POST,PUT')
         return res.writeHead(204).end()
       }
-      if(route==='GET /api/health') return reply({ok:true,mode:'signed',network:'testnet',account:d.account,policy:d.policy})
-      if(route==='GET /api/state') return reply({...await state(d),mode:'signed'})
+      if(route==='GET /api/health') return reply({ok:true,mode,signingEnabled,network:'testnet',account:d.account,policy:d.policy})
+      if(route==='GET /api/state') return reply({...await state(d),mode,signingEnabled})
       if(route==='GET /api/events') return reply({events:await events(d),attempts:history,proofs:d.proofs})
       if(route==='GET /api/mpp/oracle-quote'){
         const out=await oracle(req.headers.authorization)
@@ -115,16 +125,26 @@ export async function start(port=8787) {
         raw+=chunk
         if(raw.length>8192) return reply({error:'Body too large'},413)
       }
-      const body=JSON.parse(raw||'{}')
+      const parsed:unknown=JSON.parse(raw||'{}')
+      if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)) return reply({error:'Expected JSON object'},400)
+      const body=parsed as Record<string,unknown>
       if(route==='POST /api/preview'){
+        if(typeof body.merchant!=='string') return reply({error:'Invalid Stellar merchant address'},400)
         const result=await view(d,d.policy,'preview',...ruleArgs(d),addr(body.merchant),amount(stroops(body.amount)))
         return reply({status:'ALLOWED',remaining:result.value,ledger:result.ledger,mode:'preview'})
+      }
+      if(!signingEnabled||!adapter||!cfo){
+        return reply({
+          error:'Signing keys not configured (running in edge-rpc read + live preview mode). Provide scripts/.keys/testnet.json or deploy locally with `npm run deploy:local` for signed Testnet transactions.',
+          mode:'edge-rpc',
+          signingEnabled:false,
+        },501)
       }
       if(busy) return reply({error:'Settlement already in progress'},409)
       locked=busy=true
       if(route==='POST /api/charge'){
-        if(!['allowed','rogue','over'].includes(body.scenario)) return reply({error:'Invalid scenario'},400)
-        const proof=await adapter.execute(base+'/api/mpp/oracle-quote',body.scenario)
+        if(typeof body.scenario!=='string'||!['allowed','rogue','over'].includes(body.scenario)) return reply({error:'Invalid scenario'},400)
+        const proof=await adapter.execute(base+'/api/mpp/oracle-quote',body.scenario as 'allowed'|'rogue'|'over')
         history.unshift(proof)
         if(history.length>64) history.pop()
         return reply(proof)
@@ -155,9 +175,9 @@ export async function start(port=8787) {
   const address=app.address()
   if(!address||typeof address==='string') throw Error('No listening address')
   base='http://127.0.0.1:'+address.port
-  return {app,base}
+  return {app,base,mode,signingEnabled}
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
-  const {base}=await start(Number(process.env.PORT??8787))
-  console.log('OrbitCap Testnet API',base)
+  const {base,mode,signingEnabled}=await start(Number(process.env.PORT??8787))
+  console.log(`OrbitCap Testnet API (${mode}, signingEnabled=${signingEnabled})`,base)
 }

@@ -1,21 +1,39 @@
-import {Address,Contract,Operation,xdr} from '@stellar/stellar-sdk'
+import {Address,Contract,Keypair,Operation,xdr} from '@stellar/stellar-sdk'
 import {readFileSync,writeFileSync,mkdirSync,existsSync} from 'node:fs'
-import {join} from 'node:path'
+import {dirname,join} from 'node:path'
 import {createHash} from 'node:crypto'
 import {identity} from './identity.mjs'
 import {accountHash,addr,amount,encodeConfig,entry,invoke,raw,server,state,submit,sym,token,vec,verifier} from '../packages/mpp-adapter/network.ts'
 
-const out='deployments/testnet.json'
-const wasm=readFileSync(join(process.env.CARGO_TARGET_DIR||'target','wasm32v1-none','release','orbitcap_policy.wasm'))
+const isLocal=process.argv.includes('--local')
+const out=isLocal?'.local/testnet.json':'deployments/testnet.json'
+const wasmPath=join(process.env.CARGO_TARGET_DIR||'target','wasm32v1-none','release','orbitcap_policy.wasm')
+if(!existsSync(wasmPath)){
+  console.error(`Missing compiled policy WASM at ${wasmPath}.\nBuild it first with: cargo build --release --target wasm32v1-none`)
+  process.exit(1)
+}
+
+function loadLocalKeys(){
+  const keyFile='.local/keys.json'
+  if(!existsSync(keyFile)){
+    mkdirSync('.local',{recursive:true,mode:0o700})
+    const keys=Object.fromEntries(['cfo','agent','merchant'].map(role=>[role,Keypair.random().secret()]))
+    writeFileSync(keyFile,JSON.stringify(keys,null,2)+'\n',{mode:0o600,flag:'wx'})
+  }
+  const {cfo,agent,merchant}=JSON.parse(readFileSync(keyFile,'utf8'))
+  return {cfo:Keypair.fromSecret(cfo),agent:Keypair.fromSecret(agent),merchant:Keypair.fromSecret(merchant)}
+}
+
+const wasm=readFileSync(wasmPath)
 const policyHash=createHash('sha256').update(wasm).digest('hex')
-const {cfo,agent,merchant}=identity(true)
+const {cfo,agent,merchant}=isLocal?loadLocalKeys():identity(true)
 const source=cfo.publicKey()
-const d=existsSync(out)?JSON.parse(readFileSync(out)): {
+const d=existsSync(out)?JSON.parse(readFileSync(out,'utf8')): {
   network:'testnet',token,accountHash,verifier,policyHash,ruleId:0,
   cfo:source,agent:agent.publicKey(),merchant:merchant.publicKey(),rogue:source,transactions:{}
 }
 if(d.cfo!==source || d.policyHash!==policyHash || d.agent!==agent.publicKey()) throw Error('Existing deployment differs. Preserve its keys and manifest.')
-mkdirSync('deployments',{recursive:true})
+mkdirSync(dirname(out),{recursive:true})
 function save(name,proof) {
   const {value,...publicProof}=proof
   d.transactions[name]=publicProof

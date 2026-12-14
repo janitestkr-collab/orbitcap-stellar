@@ -5,14 +5,22 @@ import type {
   ChargePayload,
   MerchantEntry,
   OrbitCapState,
+  PolicyActionOutcome,
   PolicyConfig,
 } from '../types';
 import {
   DEFAULT_CHARGE_XLM,
   DEFAULT_POLICY,
-  EDGE_SIMULATION_NOTICE,
+  formatStroopsExact,
   formatXlm,
+  formatXlmInputExact,
+  getRollingCapTrigger,
+  isSandboxOverlayActive,
+  parseXlmToStroops,
+  provenanceLabel,
+  resolvePolicyStroops,
   stellarTxUrl,
+  stroopsToXlm,
   truncateAddress,
 } from '../api';
 import { CheckCircleIcon, CopyIcon, ExternalLinkIcon, ShieldBlockIcon } from './Icons';
@@ -21,10 +29,26 @@ interface PolicyRulesViewProps {
   state: OrbitCapState;
   busyAction: string | null;
   canUndoPolicy: boolean;
-  onApplyPolicy: (nextPolicy: PolicyConfig) => Promise<void>;
-  onUndoPolicy: () => void;
+  onApplyPolicy: (nextPolicy: PolicyConfig) => Promise<PolicyActionOutcome>;
+  onUndoPolicy: () => Promise<PolicyActionOutcome>;
   onRunCustomCharge: (payload: ChargePayload, asAttack: boolean) => Promise<AuditEvent>;
+  onRunLocalRollingDemo: () => AuditEvent;
   onNavigateArena: () => void;
+}
+
+function resultHeadline(event: AuditEvent): string {
+  if (event.verdict === 'unavailable') return 'RPC Preview Unavailable';
+  const label = provenanceLabel(event.provenance);
+  if (event.verdict === 'settled' && event.provenance === 'on_chain_tx') {
+    return `Settled on-chain (${formatXlm(event.amountXlm)})`;
+  }
+  if (event.verdict === 'preview_allowed' || event.verdict === 'local_allowed') {
+    return `Allowed (${formatXlm(event.amountXlm)}) · ${label}`;
+  }
+  if (event.provenance === 'on_chain_tx') {
+    return `Blocked on-chain (${event.errorCode || '#4102'})`;
+  }
+  return `Blocked (${event.errorCode || '#4102'}) · ${label}`;
 }
 
 export function PolicyRulesView({
@@ -34,10 +58,15 @@ export function PolicyRulesView({
   onApplyPolicy,
   onUndoPolicy,
   onRunCustomCharge,
+  onRunLocalRollingDemo,
   onNavigateArena,
 }: PolicyRulesViewProps) {
-  const [maxPerTx, setMaxPerTx] = useState(state.policy.maxPerTxXlm.toFixed(2));
-  const [rollingCap, setRollingCap] = useState(state.policy.rollingCapXlm.toFixed(2));
+  const [maxPerTx, setMaxPerTx] = useState(
+    formatXlmInputExact(state.policy.maxPerTxXlm, state.policy.maxPerTxStroops)
+  );
+  const [rollingCap, setRollingCap] = useState(
+    formatXlmInputExact(state.policy.rollingCapXlm, state.policy.rollingCapStroops)
+  );
   const [periodLedgers, setPeriodLedgers] = useState(String(state.policy.periodLedgers));
   const [merchants, setMerchants] = useState<MerchantEntry[]>(state.policy.allowedMerchants);
 
@@ -46,33 +75,44 @@ export function PolicyRulesView({
   const [policyError, setPolicyError] = useState<string | null>(null);
   const [policySavedNotice, setPolicySavedNotice] = useState<string | null>(null);
 
-  const [testAmount, setTestAmount] = useState(DEFAULT_CHARGE_XLM.toFixed(2));
+  const [testAmount, setTestAmount] = useState(formatXlmInputExact(DEFAULT_CHARGE_XLM));
   const [testDestination, setTestDestination] = useState(state.rogueAddress);
   const [testMerchantLabel, setTestMerchantLabel] = useState('Unlisted Rogue');
   const [testMethod, setTestMethod] = useState<CallMethod>('transfer');
   const [testResult, setTestResult] = useState<AuditEvent | null>(null);
+  const [builderError, setBuilderError] = useState<string | null>(null);
+  const [rollingConditionNote, setRollingConditionNote] = useState<string | null>(null);
   const [copiedQuickstart, setCopiedQuickstart] = useState(false);
 
   useEffect(() => {
-    setMaxPerTx(state.policy.maxPerTxXlm.toFixed(2));
-    setRollingCap(state.policy.rollingCapXlm.toFixed(2));
+    setMaxPerTx(formatXlmInputExact(state.policy.maxPerTxXlm, state.policy.maxPerTxStroops));
+    setRollingCap(formatXlmInputExact(state.policy.rollingCapXlm, state.policy.rollingCapStroops));
     setPeriodLedgers(String(state.policy.periodLedgers));
     setMerchants(state.policy.allowedMerchants);
   }, [state.policy]);
+
+  const clearBuilderFeedback = () => {
+    setTestResult(null);
+    setBuilderError(null);
+    setRollingConditionNote(null);
+  };
 
   const handleAddMerchant = () => {
     const label = newLabel.trim();
     const address = newAddress.trim().toUpperCase();
     if (!label) {
       setPolicyError('Enter a merchant label before adding.');
+      setPolicySavedNotice(null);
       return;
     }
     if (!/^[WMGC][A-Z2-7]{55,68}$/.test(address)) {
       setPolicyError('Merchant address must be a valid Stellar strkey starting with G, C, M, or W.');
+      setPolicySavedNotice(null);
       return;
     }
     if (merchants.some((m) => m.address.toUpperCase() === address)) {
       setPolicyError('That merchant address is already on the allowlist.');
+      setPolicySavedNotice(null);
       return;
     }
     setMerchants([
@@ -86,33 +126,38 @@ export function PolicyRulesView({
     setNewLabel('');
     setNewAddress('');
     setPolicyError(null);
+    setPolicySavedNotice(null);
   };
 
   const handleRemoveMerchant = (id: string) => {
     setMerchants((prev) => prev.filter((m) => m.id !== id));
+    setPolicySavedNotice(null);
   };
 
   const handleResetDefaults = () => {
-    setMaxPerTx(DEFAULT_POLICY.maxPerTxXlm.toFixed(2));
-    setRollingCap(DEFAULT_POLICY.rollingCapXlm.toFixed(2));
+    setMaxPerTx(formatXlmInputExact(DEFAULT_POLICY.maxPerTxXlm, DEFAULT_POLICY.maxPerTxStroops));
+    setRollingCap(formatXlmInputExact(DEFAULT_POLICY.rollingCapXlm, DEFAULT_POLICY.rollingCapStroops));
     setPeriodLedgers(String(state.policy.periodLedgers));
     setMerchants(structuredClone(DEFAULT_POLICY.allowedMerchants));
     setPolicyError(null);
-    setPolicySavedNotice('Restored default Testnet spend guardrails.');
+    setPolicySavedNotice('Restored default Testnet spend guardrails (not yet applied).');
   };
 
   const handleAutoFix = () => {
-    const parsedPerTx = Number(maxPerTx);
-    const safePerTx =
-      Number.isFinite(parsedPerTx) && parsedPerTx > 0 ? Math.min(parsedPerTx, 2.5) : 0.5;
-    const parsedRolling = Number(rollingCap);
+    const parsedPerTx = parseXlmToStroops(maxPerTx);
+    const safePerTx = parsedPerTx.ok
+      ? Math.min(stroopsToXlm(parsedPerTx.stroops), 2.5)
+      : 0.5;
+    const parsedRolling = parseXlmToStroops(rollingCap);
     const safeRolling =
-      Number.isFinite(parsedRolling) && parsedRolling >= safePerTx ? parsedRolling : safePerTx * 10;
+      parsedRolling.ok && stroopsToXlm(parsedRolling.stroops) >= safePerTx
+        ? stroopsToXlm(parsedRolling.stroops)
+        : safePerTx * 10;
     const safeMerchants =
       merchants.length > 0 ? merchants : structuredClone(DEFAULT_POLICY.allowedMerchants);
 
-    setMaxPerTx(safePerTx.toFixed(2));
-    setRollingCap(safeRolling.toFixed(2));
+    setMaxPerTx(formatXlmInputExact(safePerTx));
+    setRollingCap(formatXlmInputExact(safeRolling));
     setPeriodLedgers(String(state.policy.periodLedgers));
     setMerchants(safeMerchants);
     setPolicyError(null);
@@ -120,9 +165,17 @@ export function PolicyRulesView({
   };
 
   const handleExportPolicyJson = () => {
+    const parsedPerTx = parseXlmToStroops(maxPerTx);
+    const parsedRolling = parseXlmToStroops(rollingCap);
     const payload: PolicyConfig = {
-      maxPerTxXlm: Number(maxPerTx) || DEFAULT_POLICY.maxPerTxXlm,
-      rollingCapXlm: Number(rollingCap) || DEFAULT_POLICY.rollingCapXlm,
+      maxPerTxXlm: parsedPerTx.ok ? stroopsToXlm(parsedPerTx.stroops) : DEFAULT_POLICY.maxPerTxXlm,
+      rollingCapXlm: parsedRolling.ok
+        ? stroopsToXlm(parsedRolling.stroops)
+        : DEFAULT_POLICY.rollingCapXlm,
+      maxPerTxStroops: parsedPerTx.ok ? parsedPerTx.stroopsStr : DEFAULT_POLICY.maxPerTxStroops,
+      rollingCapStroops: parsedRolling.ok
+        ? parsedRolling.stroopsStr
+        : DEFAULT_POLICY.rollingCapStroops,
       periodLedgers: state.policy.periodLedgers,
       allowedMerchants: merchants,
     };
@@ -137,14 +190,19 @@ export function PolicyRulesView({
 
   const handleSubmitPolicy = async (e: React.FormEvent) => {
     e.preventDefault();
-    const parsedPerTx = Number(maxPerTx);
-    const parsedRolling = Number(rollingCap);
+    setPolicySavedNotice(null);
 
-    if (!Number.isFinite(parsedPerTx) || parsedPerTx <= 0) {
-      setPolicyError('Max per-tx must be greater than 0 XLM.');
+    const parsedPerTx = parseXlmToStroops(maxPerTx);
+    if (!parsedPerTx.ok) {
+      setPolicyError(`Max per-tx: ${parsedPerTx.error}`);
       return;
     }
-    if (!Number.isFinite(parsedRolling) || parsedRolling < parsedPerTx) {
+    const parsedRolling = parseXlmToStroops(rollingCap);
+    if (!parsedRolling.ok) {
+      setPolicyError(`Rolling window cap: ${parsedRolling.error}`);
+      return;
+    }
+    if (parsedRolling.stroops < parsedPerTx.stroops) {
       setPolicyError('Rolling window cap must be at least Max per-tx.');
       return;
     }
@@ -154,67 +212,118 @@ export function PolicyRulesView({
     }
 
     setPolicyError(null);
-    await onApplyPolicy({
-      maxPerTxXlm: Number(parsedPerTx.toFixed(7)),
-      rollingCapXlm: Number(parsedRolling.toFixed(7)),
+    const outcome = await onApplyPolicy({
+      maxPerTxXlm: stroopsToXlm(parsedPerTx.stroops),
+      rollingCapXlm: stroopsToXlm(parsedRolling.stroops),
+      maxPerTxStroops: parsedPerTx.stroopsStr,
+      rollingCapStroops: parsedRolling.stroopsStr,
       periodLedgers: state.policy.periodLedgers,
       allowedMerchants: merchants,
     });
-    setPolicySavedNotice(
-      state.mode === 'signed'
-        ? 'Spend policy updated on Stellar Testnet.'
-        : EDGE_SIMULATION_NOTICE
-    );
+
+    if (outcome.ok) {
+      setPolicySavedNotice(
+        state.mode === 'signed' && state.signingEnabled
+          ? 'Spend policy updated on Stellar Testnet.'
+          : 'Local sandbox policy override applied (0 RPC calls; no on-chain tx).'
+      );
+    } else {
+      setPolicySavedNotice(null);
+      setPolicyError(outcome.error || 'Policy update failed.');
+    }
+  };
+
+  const handleUndoClick = async () => {
+    setPolicyError(null);
+    setPolicySavedNotice(null);
+    const outcome = await onUndoPolicy();
+    if (outcome.ok) {
+      setPolicySavedNotice(
+        state.mode === 'signed' && state.signingEnabled
+          ? 'Previous spend policy restored on Stellar Testnet.'
+          : 'Previous local sandbox policy restored (0 RPC calls).'
+      );
+    } else {
+      setPolicyError(outcome.error || 'Policy undo failed.');
+    }
   };
 
   const applyPreset = (preset: 'allowed' | 'rogue' | 'pertx' | 'rolling' | 'method') => {
+    clearBuilderFeedback();
     const primary = merchants[0] ?? DEFAULT_POLICY.allowedMerchants[0];
     if (preset === 'allowed') {
-      setTestAmount(DEFAULT_CHARGE_XLM.toFixed(2));
+      setTestAmount(formatXlmInputExact(DEFAULT_CHARGE_XLM));
       setTestDestination(primary.address);
       setTestMerchantLabel(primary.label);
       setTestMethod('transfer');
     } else if (preset === 'rogue') {
-      setTestAmount(DEFAULT_CHARGE_XLM.toFixed(2));
+      setTestAmount(formatXlmInputExact(DEFAULT_CHARGE_XLM));
       setTestDestination(state.rogueAddress);
       setTestMerchantLabel('Unlisted Rogue');
       setTestMethod('transfer');
     } else if (preset === 'pertx') {
-      setTestAmount((state.policy.maxPerTxXlm + 0.01).toFixed(2));
+      const { maxPerTx: maxStroops } = resolvePolicyStroops(state.policy);
+      setTestAmount(formatStroopsExact(maxStroops + 1n));
       setTestDestination(primary.address);
       setTestMerchantLabel(primary.label);
       setTestMethod('transfer');
     } else if (preset === 'rolling') {
-      const triggerAmount = Math.max(state.remainingXlm + 0.1, state.policy.rollingCapXlm + 0.1);
-      setTestAmount(triggerAmount.toFixed(2));
+      const trigger = getRollingCapTrigger(state);
       setTestDestination(primary.address);
       setTestMerchantLabel(primary.label);
       setTestMethod('transfer');
+      if (trigger.canTriggerLive && trigger.amountInput) {
+        setTestAmount(trigger.amountInput);
+        setRollingConditionNote(null);
+      } else {
+        setRollingConditionNote(
+          trigger.reason ||
+            'Check precedence: #4103 fires before #4104 while remaining budget >= max per-tx.'
+        );
+      }
     } else {
-      setTestAmount(DEFAULT_CHARGE_XLM.toFixed(2));
+      setTestAmount(formatXlmInputExact(DEFAULT_CHARGE_XLM));
       setTestDestination(primary.address);
       setTestMerchantLabel(primary.label);
       setTestMethod('approve');
     }
   };
 
-  const handleRunBuilder = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const amount = Number(testAmount);
-    if (!Number.isFinite(amount) || amount <= 0) return;
+  const executeBuilderSubmission = async () => {
+    setTestResult(null);
+    setBuilderError(null);
+
+    const parsedAmount = parseXlmToStroops(testAmount);
+    if (!parsedAmount.ok) {
+      setBuilderError(`Amount: ${parsedAmount.error}`);
+      return;
+    }
+
+    const dest = testDestination.trim();
+    if (!/^[GCMW][A-Z2-7]{55,68}$/.test(dest)) {
+      setBuilderError('Destination must be a valid Stellar strkey starting with G, C, M, or W.');
+      return;
+    }
+
     const isAllowedDest = state.policy.allowedMerchants.some(
-      (m) => m.address.toUpperCase() === testDestination.trim().toUpperCase()
+      (m) => m.address.toUpperCase() === dest.toUpperCase()
     );
+    const { maxPerTx: maxPerTxStroops } = resolvePolicyStroops(state.policy);
+    const remainingStroops = /^\d+$/.test(state.remainingStroops || '')
+      ? BigInt(state.remainingStroops)
+      : 0n;
     const asAttack =
       !isAllowedDest ||
       testMethod !== 'transfer' ||
-      amount > state.policy.maxPerTxXlm ||
-      state.rollingSpentXlm + amount > state.policy.rollingCapXlm;
+      parsedAmount.stroops > maxPerTxStroops ||
+      parsedAmount.stroops > remainingStroops;
 
     const event = await onRunCustomCharge(
       {
-        amountXlm: Number(amount.toFixed(7)),
-        destination: testDestination.trim(),
+        amountXlm: stroopsToXlm(parsedAmount.stroops),
+        amountStroops: parsedAmount.stroopsStr,
+        amountInput: testAmount.trim(),
+        destination: dest,
         merchantLabel: testMerchantLabel.trim() || 'Custom Destination',
         endpoint:
           testMethod !== 'transfer'
@@ -229,6 +338,17 @@ export function PolicyRulesView({
     setTestResult(event);
   };
 
+  const handleRunBuilder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeBuilderSubmission();
+  };
+
+  const handleRunRollingDemo = () => {
+    setBuilderError(null);
+    const evt = onRunLocalRollingDemo();
+    setTestResult(evt);
+  };
+
   const handleCopyQuickstart = async () => {
     const snippet = 'npm install && npm run demo:judge';
     try {
@@ -241,6 +361,10 @@ export function PolicyRulesView({
   };
 
   const resultTxUrl = stellarTxUrl(testResult?.txHash);
+  const willRunLocalCheck =
+    testMethod !== 'transfer' ||
+    state.mode === 'preview' ||
+    (state.mode === 'edge-rpc' && isSandboxOverlayActive());
 
   return (
     <section className="policy-layout" aria-label="Policy Rules and Custom Sandbox">
@@ -251,8 +375,8 @@ export function PolicyRulesView({
             <button
               type="button"
               className="utility-link"
-              onClick={onUndoPolicy}
-              disabled={!canUndoPolicy}
+              onClick={handleUndoClick}
+              disabled={!canUndoPolicy || busyAction !== null}
             >
               Undo
             </button>
@@ -275,12 +399,15 @@ export function PolicyRulesView({
             </label>
             <input
               id="policy-max-tx"
-              type="number"
-              step="0.1"
-              min="0.01"
+              type="text"
+              inputMode="decimal"
               className="text-input tabular-val"
               value={maxPerTx}
-              onChange={(e) => setMaxPerTx(e.target.value)}
+              onChange={(e) => {
+                setMaxPerTx(e.target.value);
+                setPolicyError(null);
+                setPolicySavedNotice(null);
+              }}
             />
           </div>
 
@@ -290,12 +417,15 @@ export function PolicyRulesView({
             </label>
             <input
               id="policy-rolling-cap"
-              type="number"
-              step="0.5"
-              min="0.1"
+              type="text"
+              inputMode="decimal"
               className="text-input tabular-val"
               value={rollingCap}
-              onChange={(e) => setRollingCap(e.target.value)}
+              onChange={(e) => {
+                setRollingCap(e.target.value);
+                setPolicyError(null);
+                setPolicySavedNotice(null);
+              }}
             />
           </div>
 
@@ -379,9 +509,9 @@ export function PolicyRulesView({
           <button type="submit" className="btn btn-primary" disabled={busyAction !== null}>
             {busyAction === 'policy'
               ? 'Applying policy…'
-              : state.mode === 'signed'
+              : state.mode === 'signed' && state.signingEnabled
                 ? 'Update Policy On-Chain'
-                : 'Simulate Policy Update'}
+                : 'Apply Local Policy Override'}
           </button>
           <button type="button" className="btn btn-outline" onClick={onNavigateArena}>
             View in Live Arena
@@ -409,23 +539,38 @@ export function PolicyRulesView({
               Rolling Cap #4104
             </button>
             <button type="button" className="preset-chip" onClick={() => applyPreset('method')}>
-              Approve #4105
+              Approve #4105 (Local)
             </button>
           </div>
+
+          {rollingConditionNote && (
+            <div className="condition-note-box" role="status">
+              <p className="condition-note-text">{rollingConditionNote}</p>
+              <button
+                type="button"
+                className="btn btn-outline"
+                onClick={handleRunRollingDemo}
+              >
+                Local #4104 Demo (0 RPC)
+              </button>
+            </div>
+          )}
 
           <div className="field-grid-2">
             <div className="form-field">
               <label htmlFor="builder-amount" className="field-label">
-                Amount (XLM)
+                Amount (XLM, up to 7 decimals)
               </label>
               <input
                 id="builder-amount"
-                type="number"
-                step="0.05"
-                min="0.0000001"
+                type="text"
+                inputMode="decimal"
                 className="text-input tabular-val"
                 value={testAmount}
-                onChange={(e) => setTestAmount(e.target.value)}
+                onChange={(e) => {
+                  setTestAmount(e.target.value);
+                  clearBuilderFeedback();
+                }}
               />
             </div>
 
@@ -437,11 +582,14 @@ export function PolicyRulesView({
                 id="builder-method"
                 className="text-input"
                 value={testMethod}
-                onChange={(e) => setTestMethod(e.target.value as CallMethod)}
+                onChange={(e) => {
+                  setTestMethod(e.target.value as CallMethod);
+                  clearBuilderFeedback();
+                }}
               >
-                <option value="transfer">transfer (allowed by policy)</option>
-                <option value="approve">approve (blocked #4105)</option>
-                <option value="transfer_from">transfer_from (blocked #4105)</option>
+                <option value="transfer">transfer (Live Soroban preview)</option>
+                <option value="approve">approve (#4105 Local Policy Check)</option>
+                <option value="transfer_from">transfer_from (#4105 Local Policy Check)</option>
               </select>
             </div>
           </div>
@@ -455,7 +603,10 @@ export function PolicyRulesView({
               type="text"
               className="text-input mono-input"
               value={testDestination}
-              onChange={(e) => setTestDestination(e.target.value)}
+              onChange={(e) => {
+                setTestDestination(e.target.value);
+                clearBuilderFeedback();
+              }}
             />
           </div>
 
@@ -468,35 +619,72 @@ export function PolicyRulesView({
               type="text"
               className="text-input"
               value={testMerchantLabel}
-              onChange={(e) => setTestMerchantLabel(e.target.value)}
+              onChange={(e) => {
+                setTestMerchantLabel(e.target.value);
+                clearBuilderFeedback();
+              }}
             />
           </div>
+
+          {builderError && (
+            <p className="field-error" role="alert">
+              {builderError}
+            </p>
+          )}
 
           <button type="submit" className="btn btn-charcoal btn-full" disabled={busyAction !== null}>
             {busyAction === 'custom'
               ? 'Simulating on Soroban Testnet…'
-              : 'Simulate via Soroban preview()'}
+              : willRunLocalCheck
+                ? 'Run Local Policy Check (0 RPC calls)'
+                : 'Simulate via Soroban preview()'}
           </button>
 
           {testResult && (
             <div
               className={`verdict-box ${
-                testResult.verdict === 'settled' ? 'verdict-box-green' : 'verdict-box-crimson'
+                testResult.verdict === 'unavailable'
+                  ? 'verdict-box-unavailable'
+                  : testResult.verdict === 'settled' ||
+                      testResult.verdict === 'preview_allowed' ||
+                      testResult.verdict === 'local_allowed'
+                    ? 'verdict-box-green'
+                    : 'verdict-box-crimson'
               }`}
-              role="status"
+              role={testResult.verdict === 'unavailable' ? 'alert' : 'status'}
               aria-live="polite"
             >
               <div className="verdict-head">
-                {testResult.verdict === 'settled' ? <CheckCircleIcon /> : <ShieldBlockIcon />}
-                <span>
-                  {testResult.verdict === 'settled'
-                    ? `Allowed (${formatXlm(testResult.amountXlm)})`
-                    : `Blocked on-chain (${testResult.errorCode || '#4102'})`}
-                </span>
+                {testResult.verdict === 'settled' ||
+                testResult.verdict === 'preview_allowed' ||
+                testResult.verdict === 'local_allowed' ? (
+                  <CheckCircleIcon />
+                ) : (
+                  <ShieldBlockIcon />
+                )}
+                <span>{resultHeadline(testResult)}</span>
               </div>
               <div className="verdict-sub verdict-sub-stack">
-                {testResult.verdict === 'settled' ? (
-                  resultTxUrl && testResult.txHash ? (
+                {testResult.verdict === 'unavailable' ? (
+                  <>
+                    <span className="mono-meta">
+                      {testResult.errorName || 'RPC preview unavailable'} (0.00 XLM moved)
+                    </span>
+                    <button
+                      type="button"
+                      className="inline-trigger"
+                      onClick={() => {
+                        void executeBuilderSubmission();
+                      }}
+                      disabled={busyAction !== null}
+                    >
+                      Retry preview
+                    </button>
+                  </>
+                ) : testResult.verdict === 'settled' ||
+                  testResult.verdict === 'preview_allowed' ||
+                  testResult.verdict === 'local_allowed' ? (
+                  resultTxUrl && testResult.txHash && testResult.provenance === 'on_chain_tx' ? (
                     <a
                       href={resultTxUrl}
                       target="_blank"
@@ -504,14 +692,13 @@ export function PolicyRulesView({
                       className="tx-proof-link"
                     >
                       <span className="mono-meta">
-                        tx {truncateAddress(testResult.txHash, 6, 4)}
+                        On-Chain Tx {truncateAddress(testResult.txHash, 6, 4)}
                       </span>
                       <ExternalLinkIcon />
                     </a>
                   ) : (
                     <span className="mono-meta">
-                      {testResult.executionNote || 'Live Soroban RPC simulation'} (Ledger #
-                      {testResult.ledger.toLocaleString()})
+                      {testResult.executionNote || `${provenanceLabel(testResult.provenance)} (0.00 XLM moved)`}
                     </span>
                   )
                 ) : (
@@ -520,7 +707,7 @@ export function PolicyRulesView({
                       {testResult.errorName} (0.00 XLM moved)
                     </span>
                     <span className="mono-meta">
-                      {testResult.executionNote || 'Live Soroban RPC simulation'}
+                      {testResult.executionNote || provenanceLabel(testResult.provenance)}
                     </span>
                   </>
                 )}
@@ -531,7 +718,7 @@ export function PolicyRulesView({
 
         <div className="quickstart-box">
           <div className="quickstart-head">
-            <span className="field-label">60s judge verification CLI</span>
+            <span className="field-label">60s judge verification CLI (zero keys required)</span>
             <button
               type="button"
               className="icon-copy-btn"
@@ -542,7 +729,7 @@ export function PolicyRulesView({
             </button>
           </div>
           <pre className="code-snippet">
-            <code>npm run demo:judge</code>
+            <code>npm install &amp;&amp; npm run demo:judge</code>
           </pre>
         </div>
       </div>

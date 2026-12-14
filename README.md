@@ -49,18 +49,21 @@ Native XLM SAC::transfer (only when all 5 checks pass)
 - **`apps/edge-worker/`**: Zero-key Cloudflare Edge Worker (`worker.mjs` + `wrangler.toml`) serving live Soroban Testnet RPC reads, contract events, and `orbitcap-policy::preview` simulations without holding private keys.
 - **`apps/web/`**: React + Vite firewall console (`Live Arena`, `Policy Rules`, `Audit Feed`) supporting both Live Signed Testnet mode and Live Testnet RPC mode.
 
-## Quickstart (<60s Judge Verification)
+## Quickstart (<60s Judge Verification — Zero Keys, Zero Rust Build)
 
-Requires Node.js `>=24.10` and Rust (`cargo`) for contract tests.
+Requires Node.js `>=24.10` (and Rust `cargo` only if running contract tests or deploying a new local instance).
 
 ```bash
 npm install
 npm run demo:judge
 ```
 
-`npm run demo:judge` executes all six live Stellar Testnet flows (allowed MPP payment, `#4102` rogue block, `#4103` over-cap block, CFO freeze, `#4101` post-freeze block, and unfreeze) and verifies exact vault balance conservation (`-0.10 XLM` total delta across all 6 transactions).
+`npm run demo:judge` runs cleanly on any fresh clone with zero `.keys/` and zero Rust build:
+1. Reads [`deployments/testnet.json`](deployments/testnet.json) (read-only) and verifies all 4 deployed Stellar Testnet contracts (`account`, `policy`, `verifier`, native XLM SAC `token`) plus live `accountHash` / `policyHash` WASM hashes via Soroban RPC.
+2. Verifies all 6 recorded Testnet transaction hashes (`allowed`, `#4102`, `#4103`, `freeze`, `#4101`, `unfreeze`) via `getTransaction` (status, ledger sequence, and Soroban diagnostic contract error codes).
+3. Runs 3 live real-time `orbitcap-policy::preview()` RPC simulations (`allowed`, `#4102`, `#4103`) against the live contract on Stellar Testnet.
 
-### Run the Live Console Locally (Signed Testnet Mode)
+### Run the Live Console Locally
 
 ```bash
 npm --prefix apps/web install
@@ -68,11 +71,24 @@ npm run web:build
 npm run api
 ```
 
-Open `http://127.0.0.1:8787` to interact with the live Stellar Testnet firewall console, trigger signed MPP charges, inspect on-chain Soroban events, and toggle the 1-tx CFO kill switch.
+Open `http://127.0.0.1:8787`. If `scripts/.keys/testnet.json` is absent, `npm run api` starts cleanly in `edge-rpc` (Read + Live RPC Preview, `signingEnabled: false`) mode without crashing; when signing keys are configured, it automatically enables `signed` mode (`signingEnabled: true`).
 
-### Run Contract Tests & Typecheck
+### Optional: Fresh Local Signed Deployment & 6-Tx Signed Demo
+
+To deploy an isolated personal instance to gitignored `.local/testnet.json` (preserving tracked `deployments/testnet.json`) and submit 6 fresh signed Testnet transactions:
 
 ```bash
+cargo build --release --target wasm32v1-none
+npm run deploy:local
+npm run demo:signed -- --local
+```
+
+(`npm run demo:signed` against `deployments/testnet.json` preserves the tracked manifest by default and writes run receipts to `.local/last-signed-run.json` unless `--update-manifest` is explicitly passed.)
+
+### Run Tests & Typecheck
+
+```bash
+npm test
 cargo test
 npm run typecheck
 ```

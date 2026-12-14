@@ -515,6 +515,7 @@ async function readLiveState(rpcUrl) {
   return {
     ...DEPLOYMENT,
     mode: 'edge-rpc',
+    signingEnabled: false,
     ledger: Number(latest?.sequence ?? policyRes.ledger ?? 0),
     protocolVersion: Number(latest?.protocolVersion ?? 30),
     balance: String(balanceRes.value),
@@ -640,6 +641,7 @@ export default {
       return jsonResponse({
         ok: true,
         mode: 'edge-rpc',
+        signingEnabled: false,
         network: 'testnet',
         account: DEPLOYMENT.account,
         policy: DEPLOYMENT.policy,
@@ -675,13 +677,16 @@ export default {
           return jsonResponse({ error: 'JSON required' }, 415);
         }
         const body = await readBoundedJson(request, 8192);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return jsonResponse({ error: 'Expected JSON object' }, 400);
+        }
         const merchant = typeof body.merchant === 'string' ? body.merchant.trim() : '';
         if (!/^[GCMW][A-Z2-7]{55,68}$/.test(merchant)) {
           return jsonResponse({ error: 'Invalid Stellar merchant address' }, 400);
         }
         // Validate strkey checksum before hitting RPC.
         decodeStrKey(merchant);
-        const stroopAmount = parseStroops(String(body.amount ?? ''));
+        const stroopAmount = parseStroops(body.amount);
         const result = await simulateCall(rpcUrl, DEPLOYMENT.policy, 'preview', (w) => {
           w.u32(4);
           w.scValAddress(DEPLOYMENT.account);

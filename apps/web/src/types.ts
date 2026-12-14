@@ -4,7 +4,21 @@ export type ConnectionMode = 'signed' | 'edge-rpc' | 'preview';
 
 export type ErrorCode = '#4101' | '#4102' | '#4103' | '#4104' | '#4105';
 
-export type EventVerdict = 'settled' | 'blocked' | 'frozen' | 'unfrozen' | 'policy_updated';
+export type EventProvenance =
+  | 'on_chain_tx'
+  | 'live_rpc_preview'
+  | 'local_policy_check'
+  | 'rpc_unavailable';
+
+export type EventVerdict =
+  | 'settled'
+  | 'preview_allowed'
+  | 'local_allowed'
+  | 'blocked'
+  | 'unavailable'
+  | 'frozen'
+  | 'unfrozen'
+  | 'policy_updated';
 
 export type CallMethod = 'transfer' | 'approve' | 'transfer_from';
 
@@ -19,8 +33,15 @@ export interface MerchantEntry {
 export interface PolicyConfig {
   maxPerTxXlm: number;
   rollingCapXlm: number;
+  maxPerTxStroops?: string;
+  rollingCapStroops?: string;
   periodLedgers: number;
   allowedMerchants: MerchantEntry[];
+}
+
+export interface PolicyActionOutcome {
+  ok: boolean;
+  error?: string;
 }
 
 export interface VerifiedProof {
@@ -40,6 +61,7 @@ export interface AuditEvent {
   timestamp: string;
   ledger: number;
   verdict: EventVerdict;
+  provenance: EventProvenance;
   title: string;
   endpoint: string;
   merchantLabel: string;
@@ -67,12 +89,16 @@ export interface NetworkInfo {
 
 export interface OrbitCapState {
   mode: ConnectionMode;
+  signingEnabled: boolean;
   frozen: boolean;
   freezeTxHash: string | null;
   outflowSinceFreezeXlm: number;
   vaultBalanceXlm: number;
+  vaultBalanceStroops: string;
   rollingSpentXlm: number;
+  rollingSpentStroops: string;
   remainingXlm: number;
+  remainingStroops: string;
   rogueAddress: string;
   policy: PolicyConfig;
   network: NetworkInfo;
@@ -88,6 +114,8 @@ export interface ChargePayload {
   merchantLabel: string;
   destination: string;
   amountXlm: number;
+  amountStroops?: string;
+  amountInput?: string;
   method?: CallMethod;
 }
 

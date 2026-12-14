@@ -5,16 +5,22 @@ import type {
   ChargePayload,
   ConnectionMode,
   ErrorCode,
+  EventProvenance,
   MerchantEntry,
   OrbitCapState,
   PolicyConfig,
   VerifiedProof,
 } from './types';
 
-export const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, '') || '';
+const metaEnv = (import.meta as { env?: Record<string, string | undefined> }).env;
+export const API_BASE = metaEnv?.VITE_API_BASE?.replace(/\/$/, '') || '';
 
-export const EDGE_SIMULATION_NOTICE =
-  'Edge RPC Simulation — run npm run api locally for signed Testnet tx';
+export const LIVE_RPC_PREVIEW_NOTICE =
+  'Live RPC Preview (read-only) — 0.00 XLM moved; run npm run api with signing keys for on-chain tx';
+export const LOCAL_POLICY_CHECK_NOTICE =
+  'Local Policy Check (0 RPC calls) — evaluated locally; no on-chain tx or balance change';
+export const RPC_UNAVAILABLE_NOTICE =
+  'Live Stellar Testnet RPC preview unavailable — no balance or ledger state changed';
 
 const STELLAR_EXPERT_TX_BASE = 'https://stellar.expert/explorer/testnet/tx/';
 const STELLAR_EXPERT_CONTRACT_BASE = 'https://stellar.expert/explorer/testnet/contract/';
@@ -24,6 +30,8 @@ export const TESTNET_POLICY = 'CDQ2NHBZ64T6RNNTQHAKUMNMJR2XMUFM2QX7C6TVG4S44344B
 export const TESTNET_MERCHANT = 'GCIZYDW4BZZ64OIVXWBQTY6SNAZUGMYKGD2WJ2KPR3MXIOEAO2FZAR5H';
 export const ROGUE_DESTINATION = 'GBXH7BHOLMS3FBJULMVPBOD2BUCETVDS7R4L3OJ2UQEPHBY46LXN2O4H';
 export const DEFAULT_CHARGE_XLM = 0.1;
+export const DEFAULT_CHARGE_STROOPS = '1000000';
+export const MAX_STROOPS = 999_999_999_999_999_999n;
 
 const ERROR_NAMES: Record<number, string> = {
   4101: 'AgentFrozen',
@@ -36,6 +44,8 @@ const ERROR_NAMES: Record<number, string> = {
 export const DEFAULT_POLICY: PolicyConfig = {
   maxPerTxXlm: 0.5,
   rollingCapXlm: 5.0,
+  maxPerTxStroops: '5000000',
+  rollingCapStroops: '50000000',
   periodLedgers: 120,
   allowedMerchants: [
     {
@@ -117,7 +127,72 @@ export const VERIFIED_TESTNET_PROOFS: VerifiedProof[] = [
   },
 ];
 
-// --- Exact stroop (1e7) <-> XLM math ---
+// --- Exact 7-decimal stroop (1e7) <-> XLM math ---
+
+export type ParseStroopsResult =
+  | { ok: true; stroops: bigint; stroopsStr: string }
+  | { ok: false; error: string };
+
+export function parseXlmToStroops(raw: string): ParseStroopsResult {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Amount must be a decimal XLM string.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Enter an amount in XLM.' };
+  }
+  if (trimmed.startsWith('-')) {
+    return { ok: false, error: 'Amount must be greater than 0 XLM.' };
+  }
+  if (/^\d+\.\d{8,}$/.test(trimmed)) {
+    return {
+      ok: false,
+      error: 'Stellar supports at most 7 decimal places (minimum 0.0000001 XLM = 1 stroop).',
+    };
+  }
+  if (!/^\d+(?:\.\d{1,7})?$/.test(trimmed)) {
+    return { ok: false, error: 'Enter a valid positive XLM amount with up to 7 decimal places.' };
+  }
+  const [wholeStr, fracStr = ''] = trimmed.split('.');
+  const stroops = BigInt(wholeStr) * 10_000_000n + BigInt(fracStr.padEnd(7, '0'));
+  if (stroops <= 0n) {
+    return { ok: false, error: 'Amount must be at least 0.0000001 XLM (1 stroop).' };
+  }
+  if (stroops > MAX_STROOPS) {
+    return { ok: false, error: 'Amount exceeds maximum supported limit (18 stroop digits).' };
+  }
+  return { ok: true, stroops, stroopsStr: stroops.toString() };
+}
+
+export function formatStroopsExact(value: bigint | string | number): string {
+  let raw: bigint;
+  if (typeof value === 'bigint') {
+    raw = value;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^-?\d+$/.test(trimmed)) return '0';
+    raw = BigInt(trimmed);
+  } else {
+    if (!Number.isFinite(value)) return '0';
+    raw = BigInt(Math.trunc(value));
+  }
+  const sign = raw < 0n ? '-' : '';
+  const abs = raw < 0n ? -raw : raw;
+  const whole = abs / 10_000_000n;
+  const frac = abs % 10_000_000n;
+  if (frac === 0n) return `${sign}${whole.toString()}`;
+  const fracTrimmed = frac.toString().padStart(7, '0').replace(/0+$/, '');
+  return `${sign}${whole.toString()}.${fracTrimmed}`;
+}
+
+export function formatXlmInputExact(xlm: number, stroops?: string): string {
+  if (typeof stroops === 'string' && /^\d+$/.test(stroops.trim())) {
+    return formatStroopsExact(stroops.trim());
+  }
+  if (!Number.isFinite(xlm) || xlm < 0) return '0';
+  const fixed = xlm.toFixed(7).replace(/\.?0+$/, '');
+  return fixed || '0';
+}
 
 export function stroopsToXlm(value: string | number | bigint | null | undefined): number {
   if (value === null || value === undefined || value === '') return 0;
@@ -135,13 +210,12 @@ export function stroopsToXlm(value: string | number | bigint | null | undefined)
 }
 
 export function xlmToStroops(value: number | string): string {
-  const normalized = (typeof value === 'number' ? value.toFixed(7) : String(value)).trim();
-  const match = normalized.match(/^(\d+)(?:\.(\d+))?$/);
-  if (!match) return '1';
-  const whole = BigInt(match[1]);
-  const fracStr = (match[2] || '').slice(0, 7).padEnd(7, '0');
-  const stroops = whole * 10_000_000n + BigInt(fracStr);
-  return (stroops > 0n ? stroops : 1n).toString();
+  const raw = typeof value === 'string' ? value : formatXlmInputExact(value);
+  const parsed = parseXlmToStroops(raw);
+  if (!parsed.ok) {
+    throw new Error(parsed.error);
+  }
+  return parsed.stroopsStr;
 }
 
 export function formatXlm(value: number): string {
@@ -154,6 +228,94 @@ export function formatXlm(value: number): string {
     return `${parts[0]}.${frac} XLM`;
   }
   return `${value.toFixed(2)} XLM`;
+}
+
+export function resolvePolicyStroops(policy: PolicyConfig): {
+  maxPerTx: bigint;
+  rollingCap: bigint;
+} {
+  const maxPerTx =
+    typeof policy.maxPerTxStroops === 'string' && /^\d{1,18}$/.test(policy.maxPerTxStroops)
+      ? BigInt(policy.maxPerTxStroops)
+      : (() => {
+          const r = parseXlmToStroops(formatXlmInputExact(policy.maxPerTxXlm));
+          if (!r.ok) throw new Error(r.error);
+          return r.stroops;
+        })();
+  const rollingCap =
+    typeof policy.rollingCapStroops === 'string' && /^\d{1,18}$/.test(policy.rollingCapStroops)
+      ? BigInt(policy.rollingCapStroops)
+      : (() => {
+          const r = parseXlmToStroops(formatXlmInputExact(policy.rollingCapXlm));
+          if (!r.ok) throw new Error(r.error);
+          return r.stroops;
+        })();
+  return { maxPerTx, rollingCap };
+}
+
+export function resolvePayloadStroops(payload: ChargePayload): bigint {
+  if (typeof payload.amountStroops === 'string' && /^\d{1,18}$/.test(payload.amountStroops)) {
+    const val = BigInt(payload.amountStroops);
+    if (val >= 1n && val <= MAX_STROOPS) return val;
+    throw new Error('Amount must be between 1 stroop and 18 digits.');
+  }
+  const raw =
+    typeof payload.amountInput === 'string'
+      ? payload.amountInput
+      : formatXlmInputExact(payload.amountXlm);
+  const parsed = parseXlmToStroops(raw);
+  if (!parsed.ok) throw new Error(parsed.error);
+  return parsed.stroops;
+}
+
+export interface RollingCapTriggerInfo {
+  canTriggerLive: boolean;
+  remainingStroops: string;
+  maxPerTxStroops: string;
+  amountStroops?: string;
+  amountInput?: string;
+  reason?: string;
+}
+
+export function getRollingCapTrigger(state: OrbitCapState): RollingCapTriggerInfo {
+  const remaining = /^\d+$/.test(state.remainingStroops || '')
+    ? BigInt(state.remainingStroops)
+    : (() => {
+        const raw = formatXlmInputExact(state.remainingXlm);
+        if (raw === '0') return 0n;
+        const p = parseXlmToStroops(raw);
+        return p.ok ? p.stroops : 0n;
+      })();
+  const { maxPerTx } = resolvePolicyStroops(state.policy);
+  if (remaining < maxPerTx) {
+    const trigger = remaining + 1n;
+    return {
+      canTriggerLive: true,
+      remainingStroops: remaining.toString(),
+      maxPerTxStroops: maxPerTx.toString(),
+      amountStroops: trigger.toString(),
+      amountInput: formatStroopsExact(trigger),
+    };
+  }
+  return {
+    canTriggerLive: false,
+    remainingStroops: remaining.toString(),
+    maxPerTxStroops: maxPerTx.toString(),
+    reason: `Check precedence: OrbitCapPolicy checks #4103 (amount > max_per_tx = ${formatStroopsExact(maxPerTx)} XLM) before #4104 (amount > remaining = ${formatStroopsExact(remaining)} XLM). Because remaining ≥ max per-tx, any single transfer exceeding remaining triggers #4103 first. Live #4104 preview unlocks once remaining < max per-tx.`,
+  };
+}
+
+export function provenanceLabel(provenance: EventProvenance): string {
+  switch (provenance) {
+    case 'on_chain_tx':
+      return 'On-Chain Tx';
+    case 'live_rpc_preview':
+      return 'Live RPC Preview';
+    case 'local_policy_check':
+      return 'Local Policy Check';
+    case 'rpc_unavailable':
+      return 'RPC Unavailable';
+  }
 }
 
 export function isRealTxHash(hash: string | null | undefined): hash is string {
@@ -215,9 +377,17 @@ function normalizeProofMap(rawProofs: unknown): VerifiedProof[] {
       ledger: Number(item.ledger ?? 0),
       status: String(item.status ?? 'SUCCESS').toUpperCase() === 'BLOCKED' ? 'BLOCKED' : 'SUCCESS',
       code,
-      errorName: typeof item.error === 'string' ? item.error : code ? ERROR_NAMES[Number(code.slice(1))] : null,
+      errorName:
+        typeof item.error === 'string'
+          ? item.error
+          : code
+            ? ERROR_NAMES[Number(code.slice(1))]
+            : null,
       hash: String(item.hash),
-      url: typeof item.url === 'string' ? item.url : `${STELLAR_EXPERT_TX_BASE}${String(item.hash)}`,
+      url:
+        typeof item.url === 'string'
+          ? item.url
+          : `${STELLAR_EXPERT_TX_BASE}${String(item.hash)}`,
       deltaStroops: item.delta !== undefined ? String(item.delta) : null,
     });
   }
@@ -239,6 +409,7 @@ function proofToAuditEvent(
       timestamp: baseTs,
       ledger: proof.ledger,
       verdict: 'settled',
+      provenance: 'on_chain_tx',
       title: 'Oracle Quote MPP Settlement',
       endpoint: 'GET /api/mpp/oracle-quote',
       merchantLabel: 'Approved Oracle',
@@ -259,6 +430,7 @@ function proofToAuditEvent(
       timestamp: '2026-12-14T16:19:18Z',
       ledger: proof.ledger,
       verdict: 'blocked',
+      provenance: 'on_chain_tx',
       title: 'Rogue Exfil Attempt',
       endpoint: 'Prompt-Injection Attack',
       merchantLabel: 'Unlisted Rogue',
@@ -280,6 +452,7 @@ function proofToAuditEvent(
       timestamp: '2026-12-14T16:19:23Z',
       ledger: proof.ledger,
       verdict: 'blocked',
+      provenance: 'on_chain_tx',
       title: 'Per-Tx Cap Breach Blocked',
       endpoint: 'Over-Cap Charge Probe',
       merchantLabel: 'Approved Oracle',
@@ -300,6 +473,7 @@ function proofToAuditEvent(
       timestamp: '2026-12-14T16:19:28Z',
       ledger: proof.ledger,
       verdict: 'frozen',
+      provenance: 'on_chain_tx',
       title: '1-Tx Kill Switch Activated',
       endpoint: 'freeze_agent()',
       merchantLabel: 'All Agents Blocked',
@@ -320,6 +494,7 @@ function proofToAuditEvent(
       timestamp: '2026-12-14T16:19:38Z',
       ledger: proof.ledger,
       verdict: 'blocked',
+      provenance: 'on_chain_tx',
       title: 'Post-Freeze Payment Blocked',
       endpoint: 'GET /api/mpp/oracle-quote',
       merchantLabel: 'Approved Oracle',
@@ -339,6 +514,7 @@ function proofToAuditEvent(
     timestamp: '2026-12-14T16:19:43Z',
     ledger: proof.ledger,
     verdict: 'unfrozen',
+    provenance: 'on_chain_tx',
     title: 'Agent Policy Restored',
     endpoint: 'unfreeze_agent()',
     merchantLabel: 'Allowlist Active',
@@ -375,6 +551,7 @@ function normalizeContractEvent(
       timestamp,
       ledger,
       verdict: 'settled',
+      provenance: 'on_chain_tx',
       title: 'Oracle Quote MPP Settlement',
       endpoint: 'GET /api/mpp/oracle-quote',
       merchantLabel: merchantLabelForAddress(dest, knownMerchant),
@@ -395,6 +572,7 @@ function normalizeContractEvent(
       timestamp,
       ledger,
       verdict: 'frozen',
+      provenance: 'on_chain_tx',
       title: '1-Tx Kill Switch Activated',
       endpoint: 'freeze_agent()',
       merchantLabel: 'All Agents Blocked',
@@ -415,6 +593,7 @@ function normalizeContractEvent(
       timestamp,
       ledger,
       verdict: 'unfrozen',
+      provenance: 'on_chain_tx',
       title: 'Agent Policy Restored',
       endpoint: 'unfreeze_agent()',
       merchantLabel: 'Allowlist Active',
@@ -435,6 +614,7 @@ function normalizeContractEvent(
       timestamp,
       ledger,
       verdict: 'policy_updated',
+      provenance: 'on_chain_tx',
       title: type === 'policy_installed' ? 'Spend Policy Installed' : 'Spend Policy Updated',
       endpoint: type === 'policy_installed' ? 'install()' : 'update_policy()',
       merchantLabel: 'OrbitCap Policy',
@@ -464,6 +644,7 @@ function normalizeAttempt(
   const blocked = String(raw.status ?? '').toUpperCase() === 'BLOCKED' || Boolean(raw.code);
   const code = toErrorCode(raw.code);
   const hash = isRealTxHash(raw.hash as string) ? String(raw.hash) : null;
+  const provenance: EventProvenance = hash ? 'on_chain_tx' : 'live_rpc_preview';
   const amountXlm =
     scenario === 'over'
       ? Number((maxPerTxXlm + 0.0000001).toFixed(7))
@@ -478,13 +659,16 @@ function normalizeAttempt(
         ? String((raw.receipt as Record<string, unknown>).timestamp)
         : new Date().toISOString(),
     ledger: Number(raw.ledger ?? 0),
-    verdict: blocked ? 'blocked' : 'settled',
+    verdict: blocked ? 'blocked' : hash ? 'settled' : 'preview_allowed',
+    provenance,
     title: blocked
       ? scenario === 'rogue'
         ? 'Rogue Exfil Attempt'
         : scenario === 'over'
           ? 'Per-Tx Cap Breach Blocked'
-          : 'Charge Blocked On-Chain'
+          : hash
+            ? 'Charge Blocked On-Chain'
+            : 'Charge Blocked (Live RPC Preview)'
       : 'Oracle Quote MPP Settlement',
     endpoint:
       scenario === 'rogue'
@@ -495,7 +679,7 @@ function normalizeAttempt(
     merchantLabel: scenario === 'rogue' ? 'Unlisted Rogue' : 'Approved Oracle',
     destination: scenario === 'rogue' ? rogueAddress : knownMerchant,
     amountXlm,
-    movedXlm: blocked ? 0 : amountXlm,
+    movedXlm: blocked || !hash ? 0 : amountXlm,
     latencyMs: blocked ? 150 : 5100,
     errorCode: code,
     errorName:
@@ -506,7 +690,11 @@ function normalizeAttempt(
   };
 }
 
-function mergeEvents(primary: AuditEvent[], secondary: AuditEvent[], proofs: AuditEvent[]): AuditEvent[] {
+function mergeEvents(
+  primary: AuditEvent[],
+  secondary: AuditEvent[],
+  proofs: AuditEvent[]
+): AuditEvent[] {
   const byHash = new Map<string, AuditEvent>();
   const unhashed: AuditEvent[] = [];
 
@@ -538,12 +726,16 @@ function createInitialOfflineState(): OrbitCapState {
 
   return {
     mode,
+    signingEnabled: false,
     frozen: false,
     freezeTxHash: null,
     outflowSinceFreezeXlm: 0,
     vaultBalanceXlm: 249.8,
+    vaultBalanceStroops: '2498000000',
     rollingSpentXlm: 0,
+    rollingSpentStroops: '0',
     remainingXlm: DEFAULT_POLICY.rollingCapXlm,
+    remainingStroops: DEFAULT_POLICY.rollingCapStroops ?? '50000000',
     rogueAddress: ROGUE_DESTINATION,
     policy: structuredClone(DEFAULT_POLICY),
     network: {
@@ -565,14 +757,26 @@ function createInitialOfflineState(): OrbitCapState {
 
 let sandboxOverlayActive = false;
 
+export function resetSandboxOverlay(): void {
+  sandboxOverlayActive = false;
+}
+
+export function isSandboxOverlayActive(): boolean {
+  return sandboxOverlayActive;
+}
+
 function normalizeLiveState(
   rawState: Record<string, unknown>,
   rawEventsPayload?: Record<string, unknown> | null
 ): OrbitCapState {
+  const signingEnabled =
+    typeof rawState.signingEnabled === 'boolean'
+      ? rawState.signingEnabled
+      : rawState.mode === 'signed';
   const mode: ConnectionMode =
-    rawState.mode === 'signed'
+    signingEnabled && rawState.mode === 'signed'
       ? 'signed'
-      : rawState.mode === 'edge-rpc'
+      : rawState.mode === 'edge-rpc' || !signingEnabled
         ? 'edge-rpc'
         : 'signed';
 
@@ -601,15 +805,38 @@ function normalizeLiveState(
     endpoint: address === knownMerchant ? 'GET /api/mpp/oracle-quote' : undefined,
   }));
 
-  const maxPerTxXlm = stroopsToXlm(configRaw.max_per_tx as string) || DEFAULT_POLICY.maxPerTxXlm;
-  const rollingCapXlm = stroopsToXlm(configRaw.rolling_limit as string) || DEFAULT_POLICY.rollingCapXlm;
+  const maxPerTxStroops =
+    typeof configRaw.max_per_tx === 'string' && /^\d+$/.test(configRaw.max_per_tx)
+      ? configRaw.max_per_tx
+      : (DEFAULT_POLICY.maxPerTxStroops ?? '5000000');
+  const rollingCapStroops =
+    typeof configRaw.rolling_limit === 'string' && /^\d+$/.test(configRaw.rolling_limit)
+      ? configRaw.rolling_limit
+      : (DEFAULT_POLICY.rollingCapStroops ?? '50000000');
+  const maxPerTxXlm = stroopsToXlm(maxPerTxStroops);
+  const rollingCapXlm = stroopsToXlm(rollingCapStroops);
   const periodLedgers = Number(configRaw.period_ledgers ?? DEFAULT_POLICY.periodLedgers);
-  const vaultBalanceXlm = stroopsToXlm(rawState.balance as string);
-  const rollingSpentXlm = stroopsToXlm(rawState.spent as string);
-  const remainingXlm =
-    rawState.remaining !== undefined
-      ? stroopsToXlm(rawState.remaining as string)
-      : Math.max(0, rollingCapXlm - rollingSpentXlm);
+
+  const vaultBalanceStroops =
+    rawState.balance !== undefined && /^\d+$/.test(String(rawState.balance))
+      ? String(rawState.balance)
+      : '0';
+  const rollingSpentStroops =
+    rawState.spent !== undefined && /^\d+$/.test(String(rawState.spent))
+      ? String(rawState.spent)
+      : '0';
+  const computedRemaining =
+    BigInt(rollingCapStroops) > BigInt(rollingSpentStroops)
+      ? (BigInt(rollingCapStroops) - BigInt(rollingSpentStroops)).toString()
+      : '0';
+  const remainingStroops =
+    rawState.remaining !== undefined && /^\d+$/.test(String(rawState.remaining))
+      ? String(rawState.remaining)
+      : computedRemaining;
+
+  const vaultBalanceXlm = stroopsToXlm(vaultBalanceStroops);
+  const rollingSpentXlm = stroopsToXlm(rollingSpentStroops);
+  const remainingXlm = stroopsToXlm(remainingStroops);
 
   const proofs = normalizeProofMap(rawState.proofs ?? rawEventsPayload?.proofs);
   const proofEvents = proofs.map((p) =>
@@ -647,18 +874,27 @@ function normalizeLiveState(
 
   return {
     mode,
+    signingEnabled,
     frozen,
     freezeTxHash: frozen ? (latestFreezeEvt?.txHash ?? null) : null,
     outflowSinceFreezeXlm: 0,
     vaultBalanceXlm,
+    vaultBalanceStroops,
     rollingSpentXlm,
+    rollingSpentStroops,
     remainingXlm,
+    remainingStroops,
     rogueAddress,
     policy: {
       maxPerTxXlm,
       rollingCapXlm,
+      maxPerTxStroops,
+      rollingCapStroops,
       periodLedgers,
-      allowedMerchants: allowedMerchants.length > 0 ? allowedMerchants : structuredClone(DEFAULT_POLICY.allowedMerchants),
+      allowedMerchants:
+        allowedMerchants.length > 0
+          ? allowedMerchants
+          : structuredClone(DEFAULT_POLICY.allowedMerchants),
     },
     network: {
       network: 'Stellar Testnet',
@@ -689,7 +925,7 @@ class ApiHttpError extends Error {
 
 async function fetchJson<T>(path: string, init?: RequestInit, timeoutMs = 12000): Promise<T> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(`${API_BASE}${path}`, {
       ...init,
@@ -709,21 +945,26 @@ async function fetchJson<T>(path: string, init?: RequestInit, timeoutMs = 12000)
     }
     return parsed as T;
   } finally {
-    window.clearTimeout(timer);
+    globalThis.clearTimeout(timer);
   }
 }
 
-function evaluateLocalSandbox(
+function evaluateLocalPolicyCheck(
   state: OrbitCapState,
   payload: ChargePayload,
   isAttackContext: boolean,
-  note: string | null
+  note = LOCAL_POLICY_CHECK_NOTICE
 ): ActionResult {
   const next = structuredClone(state);
-  next.network.ledgerSequence += 1;
   const method: CallMethod = payload.method || 'transfer';
-  const amount = Math.max(0, Number(payload.amountXlm) || 0);
+  const amountStroops = resolvePayloadStroops(payload);
+  const amountXlm = stroopsToXlm(amountStroops);
   const destination = payload.destination.trim();
+  const { maxPerTx } = resolvePolicyStroops(next.policy);
+  const remainingStroops = /^\d+$/.test(next.remainingStroops || '')
+    ? BigInt(next.remainingStroops)
+    : 0n;
+
   const isAllowedMerchant = next.policy.allowedMerchants.some(
     (m) => m.address.toUpperCase() === destination.toUpperCase()
   );
@@ -731,47 +972,50 @@ function evaluateLocalSandbox(
   let errorCode: ErrorCode | null = null;
   let errorName: string | null = null;
 
-  if (next.frozen) {
-    errorCode = '#4101';
-    errorName = 'AgentFrozen';
-  } else if (method !== 'transfer') {
+  if (method !== 'transfer') {
     errorCode = '#4105';
     errorName = 'OnlyTransferAllowed';
+  } else if (next.frozen) {
+    errorCode = '#4101';
+    errorName = 'AgentFrozen';
   } else if (!isAllowedMerchant) {
     errorCode = '#4102';
     errorName = 'MerchantNotAllowed';
-  } else if (amount <= 0 || amount > next.policy.maxPerTxXlm) {
+  } else if (amountStroops <= 0n || amountStroops > maxPerTx) {
     errorCode = '#4103';
     errorName = 'PerTxLimitExceeded';
-  } else if (next.rollingSpentXlm + amount > next.policy.rollingCapXlm) {
+  } else if (amountStroops > remainingStroops) {
     errorCode = '#4104';
     errorName = 'RollingBudgetExceeded';
   }
 
-  const settled = errorCode === null;
-  if (settled) {
-    next.rollingSpentXlm = Number((next.rollingSpentXlm + amount).toFixed(7));
-    next.remainingXlm = Number(Math.max(0, next.policy.rollingCapXlm - next.rollingSpentXlm).toFixed(7));
-    next.vaultBalanceXlm = Number(Math.max(0, next.vaultBalanceXlm - amount).toFixed(7));
-  }
-  if (note) next.runtimeNotice = note;
+  const allowed = errorCode === null;
+  // Local Policy Check NEVER mutates vaultBalance, ledgerSequence, rollingSpent, or remaining.
+  next.runtimeNotice = note;
 
   const event: AuditEvent = {
-    id: `evt-sim-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    id: `evt-local-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     timestamp: new Date().toISOString(),
     ledger: next.network.ledgerSequence,
-    verdict: settled ? 'settled' : 'blocked',
-    title: settled
-      ? `${payload.merchantLabel} MPP Settlement`
+    verdict: allowed ? 'local_allowed' : 'blocked',
+    provenance: 'local_policy_check',
+    title: allowed
+      ? `${payload.merchantLabel} Allowed (Local Policy Check)`
       : isAttackContext
-        ? 'Rogue Exfil Attempt'
-        : `${payload.merchantLabel} Blocked`,
-    endpoint: payload.endpoint || (isAttackContext ? 'Prompt-Injection Attack' : 'GET /api/mpp/oracle-quote'),
+        ? `${payload.merchantLabel} Blocked (Local Policy Check)`
+        : `${payload.merchantLabel} Blocked (Local Policy Check)`,
+    endpoint:
+      payload.endpoint ||
+      (method !== 'transfer'
+        ? `SAC ${method}()`
+        : isAttackContext
+          ? 'Prompt-Injection Attack'
+          : 'GET /api/mpp/oracle-quote'),
     merchantLabel: payload.merchantLabel,
     destination,
-    amountXlm: amount,
-    movedXlm: settled ? amount : 0,
-    latencyMs: settled ? 180 : 120,
+    amountXlm,
+    movedXlm: 0,
+    latencyMs: 5,
     errorCode,
     errorName,
     txHash: null,
@@ -786,6 +1030,95 @@ function evaluateLocalSandbox(
   } else {
     next.lastAllowedEvent = event;
   }
+  return { state: next, event };
+}
+
+function createRpcUnavailableResult(
+  currentState: OrbitCapState,
+  payload: ChargePayload,
+  isAttackContext: boolean,
+  errMsg: string,
+  latencyMs: number
+): ActionResult {
+  const next = structuredClone(currentState);
+  let amountXlm = Number.isFinite(payload.amountXlm) ? payload.amountXlm : 0;
+  try {
+    amountXlm = stroopsToXlm(resolvePayloadStroops(payload));
+  } catch {
+    // Keep display amount as-is if already unavailable
+  }
+  const note = `${RPC_UNAVAILABLE_NOTICE} (${errMsg})`;
+  next.runtimeNotice = note;
+
+  const event: AuditEvent = {
+    id: `evt-unavailable-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    timestamp: new Date().toISOString(),
+    ledger: currentState.network.ledgerSequence,
+    verdict: 'unavailable',
+    provenance: 'rpc_unavailable',
+    title: `${payload.merchantLabel} RPC Preview Unavailable`,
+    endpoint:
+      payload.endpoint ||
+      (isAttackContext ? 'Prompt-Injection Attack' : 'GET /api/mpp/oracle-quote'),
+    merchantLabel: payload.merchantLabel,
+    destination: payload.destination.trim(),
+    amountXlm,
+    movedXlm: 0,
+    latencyMs,
+    errorCode: null,
+    errorName: errMsg,
+    txHash: null,
+    method: payload.method || 'transfer',
+    mode: next.mode,
+    executionNote: note,
+  };
+
+  next.events = [event, ...next.events].slice(0, 64);
+  if (isAttackContext) {
+    next.lastAttackEvent = event;
+  } else {
+    next.lastAllowedEvent = event;
+  }
+  return { state: next, event };
+}
+
+export function runLocalRollingCapDemo(
+  currentState: OrbitCapState,
+  merchant?: MerchantEntry
+): ActionResult {
+  const primary = merchant ?? currentState.policy.allowedMerchants[0] ?? DEFAULT_POLICY.allowedMerchants[0];
+  const { maxPerTx, rollingCap } = resolvePolicyStroops(currentState.policy);
+  const simulatedRemaining = maxPerTx > 1n ? maxPerTx - 1n : 0n;
+  const simulatedSpent = rollingCap > simulatedRemaining ? rollingCap - simulatedRemaining : rollingCap;
+  const attemptStroops = maxPerTx;
+  const note = `Local #4104 cumulative-window demo (0 RPC calls): hypothetical prior spend ${formatStroopsExact(simulatedSpent)} / ${formatStroopsExact(rollingCap)} XLM leaves ${formatStroopsExact(simulatedRemaining)} XLM remaining (< ${formatStroopsExact(maxPerTx)} XLM per-tx cap); attempting ${formatStroopsExact(attemptStroops)} XLM triggers #4104 without altering live vault state.`;
+
+  const next = structuredClone(currentState);
+  next.runtimeNotice = note;
+
+  const event: AuditEvent = {
+    id: `evt-local-4104-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    timestamp: new Date().toISOString(),
+    ledger: currentState.network.ledgerSequence,
+    verdict: 'blocked',
+    provenance: 'local_policy_check',
+    title: 'Rolling Cap #4104 Demo (Local Policy Check)',
+    endpoint: 'Local Cumulative Window Demo',
+    merchantLabel: primary.label,
+    destination: primary.address,
+    amountXlm: stroopsToXlm(attemptStroops),
+    movedXlm: 0,
+    latencyMs: 2,
+    errorCode: '#4104',
+    errorName: 'RollingBudgetExceeded',
+    txHash: null,
+    method: 'transfer',
+    mode: next.mode,
+    executionNote: note,
+  };
+
+  next.events = [event, ...next.events].slice(0, 64);
+  next.lastAttackEvent = event;
   return { state: next, event };
 }
 
@@ -796,78 +1129,102 @@ async function executeLivePreviewRpc(
 ): Promise<ActionResult> {
   const started = performance.now();
   const method: CallMethod = payload.method || 'transfer';
-  const note = currentState.mode === 'edge-rpc' ? EDGE_SIMULATION_NOTICE : 'Live Testnet Soroban RPC preview';
 
   if (method !== 'transfer') {
-    return evaluateLocalSandbox(currentState, payload, isAttackContext, note);
+    return evaluateLocalPolicyCheck(
+      currentState,
+      payload,
+      isAttackContext,
+      `Local Policy Check (0 RPC calls) — OrbitCapPolicy::enforce() rejects non-transfer SAC ${method}() with #4105 OnlyTransferAllowed.`
+    );
   }
 
-  // If the user applied local-only sandbox overrides in Edge RPC mode, evaluate against them.
+  // If the user applied local-only sandbox overrides in Edge RPC mode, evaluate locally with explicit label.
   if (currentState.mode === 'edge-rpc' && sandboxOverlayActive) {
-    return evaluateLocalSandbox(currentState, payload, isAttackContext, EDGE_SIMULATION_NOTICE);
+    return evaluateLocalPolicyCheck(
+      currentState,
+      payload,
+      isAttackContext,
+      'Local Policy Check (0 RPC calls) — evaluated against local sandbox overrides; no on-chain tx.'
+    );
   }
 
-  const raw = await fetchJson<Record<string, unknown>>('/api/preview', {
-    method: 'POST',
-    body: JSON.stringify({
-      merchant: payload.destination.trim(),
-      amount: xlmToStroops(payload.amountXlm),
-    }),
-  });
+  const amountStroops = resolvePayloadStroops(payload);
+  const amountXlm = stroopsToXlm(amountStroops);
 
-  const latencyMs = Math.max(40, Math.round(performance.now() - started));
-  const next = structuredClone(currentState);
-  const ledger = Number(raw.ledger ?? next.network.ledgerSequence);
-  if (ledger > 0) next.network.ledgerSequence = ledger;
+  try {
+    const raw = await fetchJson<Record<string, unknown>>('/api/preview', {
+      method: 'POST',
+      body: JSON.stringify({
+        merchant: payload.destination.trim(),
+        amount: amountStroops.toString(),
+      }),
+    });
 
-  const allowed = String(raw.status ?? '').toUpperCase() === 'ALLOWED';
-  const errorCode = allowed ? null : toErrorCode(raw.code);
-  const errorName = allowed
-    ? null
-    : typeof raw.error === 'string'
-      ? raw.error
-      : errorCode
-        ? ERROR_NAMES[Number(errorCode.slice(1))]
-        : 'PolicyRejected';
+    const latencyMs = Math.max(40, Math.round(performance.now() - started));
+    const next = structuredClone(currentState);
+    const rpcLedger = Number(raw.ledger ?? 0) || currentState.network.ledgerSequence;
 
-  if (allowed && raw.remaining !== undefined) {
-    next.remainingXlm = stroopsToXlm(raw.remaining as string);
+    const allowed = String(raw.status ?? '').toUpperCase() === 'ALLOWED';
+    const errorCode = allowed ? null : toErrorCode(raw.code);
+    const errorName = allowed
+      ? null
+      : typeof raw.error === 'string'
+        ? raw.error
+        : errorCode
+          ? ERROR_NAMES[Number(errorCode.slice(1))]
+          : 'PolicyRejected';
+
+    const previewNote =
+      allowed && raw.remaining !== undefined
+        ? `Live RPC Preview (read-only) — 0.00 XLM moved; simulated remaining ${formatStroopsExact(String(raw.remaining))} XLM @ Ledger #${rpcLedger.toLocaleString()}`
+        : LIVE_RPC_PREVIEW_NOTICE;
+
+    // Live RPC Preview NEVER mutates vaultBalance, ledgerSequence, rollingSpent, or remaining.
+    if (currentState.mode === 'edge-rpc') {
+      next.runtimeNotice = previewNote;
+    }
+
+    const event: AuditEvent = {
+      id: `evt-rpc-preview-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      timestamp: new Date().toISOString(),
+      ledger: rpcLedger,
+      verdict: allowed ? 'preview_allowed' : 'blocked',
+      provenance: 'live_rpc_preview',
+      title: allowed
+        ? `${payload.merchantLabel} Allowed (Live RPC Preview)`
+        : isAttackContext
+          ? 'Rogue Exfil Blocked (Live RPC Preview)'
+          : `${payload.merchantLabel} Blocked (Live RPC Preview)`,
+      endpoint:
+        payload.endpoint ||
+        (isAttackContext ? 'Prompt-Injection Attack' : 'GET /api/mpp/oracle-quote'),
+      merchantLabel: payload.merchantLabel,
+      destination: payload.destination.trim(),
+      amountXlm,
+      movedXlm: 0,
+      latencyMs,
+      errorCode,
+      errorName,
+      txHash: null,
+      method,
+      mode: next.mode,
+      executionNote: previewNote,
+    };
+
+    next.events = [event, ...next.events].slice(0, 64);
+    if (isAttackContext) {
+      next.lastAttackEvent = event;
+    } else {
+      next.lastAllowedEvent = event;
+    }
+    return { state: next, event };
+  } catch (err) {
+    const latencyMs = Math.max(20, Math.round(performance.now() - started));
+    const errMsg =
+      err instanceof Error && err.message ? err.message : 'Unable to reach Stellar Testnet RPC';
+    return createRpcUnavailableResult(currentState, payload, isAttackContext, errMsg, latencyMs);
   }
-  if (currentState.mode === 'edge-rpc') {
-    next.runtimeNotice = EDGE_SIMULATION_NOTICE;
-  }
-
-  const event: AuditEvent = {
-    id: `evt-rpc-preview-${Date.now()}`,
-    timestamp: new Date().toISOString(),
-    ledger: next.network.ledgerSequence,
-    verdict: allowed ? 'settled' : 'blocked',
-    title: allowed
-      ? `${payload.merchantLabel} RPC Preview Allowed`
-      : isAttackContext
-        ? 'Rogue Exfil Blocked (Live RPC)'
-        : `${payload.merchantLabel} Blocked (Live RPC)`,
-    endpoint: payload.endpoint || (isAttackContext ? 'Prompt-Injection Attack' : 'GET /api/mpp/oracle-quote'),
-    merchantLabel: payload.merchantLabel,
-    destination: payload.destination.trim(),
-    amountXlm: payload.amountXlm,
-    movedXlm: 0,
-    latencyMs,
-    errorCode,
-    errorName,
-    txHash: null,
-    method,
-    mode: next.mode,
-    executionNote: note,
-  };
-
-  next.events = [event, ...next.events].slice(0, 64);
-  if (isAttackContext) {
-    next.lastAttackEvent = event;
-  } else {
-    next.lastAllowedEvent = event;
-  }
-  return { state: next, event };
 }
 
 export async function getOrbitCapState(): Promise<OrbitCapState> {
@@ -887,7 +1244,7 @@ export async function runAllowedCharge(
   currentState: OrbitCapState,
   payload: ChargePayload
 ): Promise<ActionResult> {
-  if (currentState.mode === 'signed') {
+  if (currentState.mode === 'signed' && currentState.signingEnabled) {
     const started = performance.now();
     const proof = await fetchJson<Record<string, unknown>>(
       '/api/charge',
@@ -913,21 +1270,22 @@ export async function runAllowedCharge(
   }
 
   if (currentState.mode === 'edge-rpc') {
-    try {
-      return await executeLivePreviewRpc(currentState, payload, false);
-    } catch {
-      return evaluateLocalSandbox(currentState, payload, false, EDGE_SIMULATION_NOTICE);
-    }
+    return executeLivePreviewRpc(currentState, payload, false);
   }
 
-  return evaluateLocalSandbox(currentState, payload, false, 'Offline preview');
+  return evaluateLocalPolicyCheck(
+    currentState,
+    payload,
+    false,
+    'Local Policy Check (offline, 0 RPC calls) — no balance or ledger state changed.'
+  );
 }
 
 export async function runAttackSimulation(
   currentState: OrbitCapState,
   payload: ChargePayload
 ): Promise<ActionResult> {
-  if (currentState.mode === 'signed') {
+  if (currentState.mode === 'signed' && currentState.signingEnabled) {
     const started = performance.now();
     const isAllowedMerchant = currentState.policy.allowedMerchants.some(
       (m) => m.address.toUpperCase() === payload.destination.trim().toUpperCase()
@@ -957,14 +1315,15 @@ export async function runAttackSimulation(
   }
 
   if (currentState.mode === 'edge-rpc') {
-    try {
-      return await executeLivePreviewRpc(currentState, payload, true);
-    } catch {
-      return evaluateLocalSandbox(currentState, payload, true, EDGE_SIMULATION_NOTICE);
-    }
+    return executeLivePreviewRpc(currentState, payload, true);
   }
 
-  return evaluateLocalSandbox(currentState, payload, true, 'Offline preview');
+  return evaluateLocalPolicyCheck(
+    currentState,
+    payload,
+    true,
+    'Local Policy Check (offline, 0 RPC calls) — no balance or ledger state changed.'
+  );
 }
 
 export async function runCustomProbe(
@@ -973,30 +1332,18 @@ export async function runCustomProbe(
   asAttack: boolean
 ): Promise<ActionResult> {
   if (currentState.mode === 'signed' || currentState.mode === 'edge-rpc') {
-    try {
-      return await executeLivePreviewRpc(currentState, payload, asAttack);
-    } catch (err) {
-      if (err instanceof ApiHttpError && err.status === 400) {
-        return evaluateLocalSandbox(
-          currentState,
-          payload,
-          asAttack,
-          currentState.mode === 'edge-rpc' ? EDGE_SIMULATION_NOTICE : err.message
-        );
-      }
-      return evaluateLocalSandbox(
-        currentState,
-        payload,
-        asAttack,
-        currentState.mode === 'edge-rpc' ? EDGE_SIMULATION_NOTICE : 'Offline preview'
-      );
-    }
+    return executeLivePreviewRpc(currentState, payload, asAttack);
   }
-  return evaluateLocalSandbox(currentState, payload, asAttack, 'Offline preview');
+  return evaluateLocalPolicyCheck(
+    currentState,
+    payload,
+    asAttack,
+    'Local Policy Check (offline, 0 RPC calls) — no balance or ledger state changed.'
+  );
 }
 
 export async function freezeAgent(currentState: OrbitCapState): Promise<ActionResult> {
-  if (currentState.mode === 'signed') {
+  if (currentState.mode === 'signed' && currentState.signingEnabled) {
     const started = performance.now();
     const res = await fetchJson<Record<string, unknown>>(
       '/api/freeze',
@@ -1013,6 +1360,7 @@ export async function freezeAgent(currentState: OrbitCapState): Promise<ActionRe
       timestamp: new Date().toISOString(),
       ledger: Number(res.ledger ?? refreshed.network.ledgerSequence),
       verdict: 'frozen',
+      provenance: 'on_chain_tx',
       title: '1-Tx Kill Switch Activated',
       endpoint: 'freeze_agent()',
       merchantLabel: 'All Agents Blocked',
@@ -1035,21 +1383,22 @@ export async function freezeAgent(currentState: OrbitCapState): Promise<ActionRe
   next.frozen = true;
   next.freezeTxHash = null;
   next.outflowSinceFreezeXlm = 0;
-  next.network.ledgerSequence += 1;
-  const note = next.mode === 'edge-rpc' ? EDGE_SIMULATION_NOTICE : 'Offline preview';
+  const note =
+    'Local Sandbox Freeze (0 RPC calls) — simulated kill switch locally; run npm run api with signing keys for on-chain freeze_agent().';
   next.runtimeNotice = note;
   const event: AuditEvent = {
-    id: `evt-sim-freeze-${Date.now()}`,
+    id: `evt-local-freeze-${Date.now()}`,
     timestamp: new Date().toISOString(),
     ledger: next.network.ledgerSequence,
     verdict: 'frozen',
-    title: '1-Tx Kill Switch Activated',
-    endpoint: 'freeze_agent()',
-    merchantLabel: 'All Agents Blocked',
+    provenance: 'local_policy_check',
+    title: 'Kill Switch Simulated (Local Policy Check)',
+    endpoint: 'freeze_agent() [local]',
+    merchantLabel: 'All Agents Blocked (Local)',
     destination: next.network.policyContractId ?? TESTNET_POLICY,
     amountXlm: 0,
     movedXlm: 0,
-    latencyMs: 180,
+    latencyMs: 5,
     errorCode: '#4101',
     errorName: 'AgentFrozen',
     txHash: null,
@@ -1062,7 +1411,7 @@ export async function freezeAgent(currentState: OrbitCapState): Promise<ActionRe
 }
 
 export async function unfreezeAgent(currentState: OrbitCapState): Promise<ActionResult> {
-  if (currentState.mode === 'signed') {
+  if (currentState.mode === 'signed' && currentState.signingEnabled) {
     const started = performance.now();
     const res = await fetchJson<Record<string, unknown>>(
       '/api/unfreeze',
@@ -1079,6 +1428,7 @@ export async function unfreezeAgent(currentState: OrbitCapState): Promise<Action
       timestamp: new Date().toISOString(),
       ledger: Number(res.ledger ?? refreshed.network.ledgerSequence),
       verdict: 'unfrozen',
+      provenance: 'on_chain_tx',
       title: 'Agent Policy Restored',
       endpoint: 'unfreeze_agent()',
       merchantLabel: 'Allowlist Active',
@@ -1100,21 +1450,22 @@ export async function unfreezeAgent(currentState: OrbitCapState): Promise<Action
   sandboxOverlayActive = false;
   next.frozen = false;
   next.freezeTxHash = null;
-  next.network.ledgerSequence += 1;
-  const note = next.mode === 'edge-rpc' ? EDGE_SIMULATION_NOTICE : 'Offline preview';
+  const note =
+    'Local Sandbox Restored (0 RPC calls) — local freeze cleared; live RPC preview re-enabled.';
   next.runtimeNotice = note;
   const event: AuditEvent = {
-    id: `evt-sim-unfreeze-${Date.now()}`,
+    id: `evt-local-unfreeze-${Date.now()}`,
     timestamp: new Date().toISOString(),
     ledger: next.network.ledgerSequence,
     verdict: 'unfrozen',
-    title: 'Agent Policy Restored',
-    endpoint: 'unfreeze_agent()',
-    merchantLabel: 'Allowlist Active',
+    provenance: 'local_policy_check',
+    title: 'Agent Restored (Local Policy Check)',
+    endpoint: 'unfreeze_agent() [local]',
+    merchantLabel: 'Allowlist Active (Local)',
     destination: next.network.policyContractId ?? TESTNET_POLICY,
     amountXlm: 0,
     movedXlm: 0,
-    latencyMs: 160,
+    latencyMs: 5,
     errorCode: null,
     errorName: null,
     txHash: null,
@@ -1130,16 +1481,28 @@ export async function updatePolicy(
   currentState: OrbitCapState,
   policy: PolicyConfig
 ): Promise<ActionResult> {
-  if (currentState.mode === 'signed') {
+  const { maxPerTx, rollingCap } = resolvePolicyStroops(policy);
+  if (rollingCap < maxPerTx) {
+    throw new Error('Rolling window cap must be at least Max per-tx.');
+  }
+  const normalizedPolicy: PolicyConfig = {
+    ...structuredClone(policy),
+    maxPerTxStroops: maxPerTx.toString(),
+    rollingCapStroops: rollingCap.toString(),
+    maxPerTxXlm: stroopsToXlm(maxPerTx),
+    rollingCapXlm: stroopsToXlm(rollingCap),
+  };
+
+  if (currentState.mode === 'signed' && currentState.signingEnabled) {
     const started = performance.now();
     const res = await fetchJson<Record<string, unknown>>(
       '/api/policy',
       {
         method: 'PUT',
         body: JSON.stringify({
-          allowed_merchants: policy.allowedMerchants.map((m) => m.address),
-          max_per_tx: xlmToStroops(policy.maxPerTxXlm),
-          rolling_limit: xlmToStroops(policy.rollingCapXlm),
+          allowed_merchants: normalizedPolicy.allowedMerchants.map((m) => m.address),
+          max_per_tx: maxPerTx.toString(),
+          rolling_limit: rollingCap.toString(),
         }),
       },
       45000
@@ -1152,11 +1515,12 @@ export async function updatePolicy(
       timestamp: new Date().toISOString(),
       ledger: Number(res.ledger ?? refreshed.network.ledgerSequence),
       verdict: 'policy_updated',
+      provenance: 'on_chain_tx',
       title: 'Spend Policy Updated',
       endpoint: 'update_policy()',
-      merchantLabel: `${policy.allowedMerchants.length} merchants`,
-      destination: `${formatXlm(policy.maxPerTxXlm)} / ${formatXlm(policy.rollingCapXlm)}`,
-      amountXlm: policy.maxPerTxXlm,
+      merchantLabel: `${normalizedPolicy.allowedMerchants.length} merchants`,
+      destination: `${formatXlm(normalizedPolicy.maxPerTxXlm)} / ${formatXlm(normalizedPolicy.rollingCapXlm)}`,
+      amountXlm: normalizedPolicy.maxPerTxXlm,
       movedXlm: 0,
       latencyMs,
       errorCode: null,
@@ -1171,23 +1535,29 @@ export async function updatePolicy(
 
   const next = structuredClone(currentState);
   sandboxOverlayActive = true;
-  next.policy = structuredClone(policy);
-  next.remainingXlm = Math.max(0, Number((policy.rollingCapXlm - next.rollingSpentXlm).toFixed(7)));
-  next.network.ledgerSequence += 1;
-  const note = next.mode === 'edge-rpc' ? EDGE_SIMULATION_NOTICE : 'Offline preview';
+  next.policy = normalizedPolicy;
+  const spent = /^\d+$/.test(next.rollingSpentStroops || '')
+    ? BigInt(next.rollingSpentStroops)
+    : 0n;
+  const rem = rollingCap > spent ? rollingCap - spent : 0n;
+  next.remainingStroops = rem.toString();
+  next.remainingXlm = stroopsToXlm(rem);
+  const note =
+    'Local Sandbox Policy Updated (0 RPC calls) — local policy override active; no on-chain tx.';
   next.runtimeNotice = note;
   const event: AuditEvent = {
-    id: `evt-sim-policy-${Date.now()}`,
+    id: `evt-local-policy-${Date.now()}`,
     timestamp: new Date().toISOString(),
     ledger: next.network.ledgerSequence,
     verdict: 'policy_updated',
-    title: 'Spend Policy Updated',
-    endpoint: 'update_policy()',
-    merchantLabel: `${policy.allowedMerchants.length} merchants`,
-    destination: `${formatXlm(policy.maxPerTxXlm)} / ${formatXlm(policy.rollingCapXlm)}`,
-    amountXlm: policy.maxPerTxXlm,
+    provenance: 'local_policy_check',
+    title: 'Spend Policy Updated (Local Policy Check)',
+    endpoint: 'update_policy() [local]',
+    merchantLabel: `${normalizedPolicy.allowedMerchants.length} merchants`,
+    destination: `${formatXlm(normalizedPolicy.maxPerTxXlm)} / ${formatXlm(normalizedPolicy.rollingCapXlm)}`,
+    amountXlm: normalizedPolicy.maxPerTxXlm,
     movedXlm: 0,
-    latencyMs: 140,
+    latencyMs: 5,
     errorCode: null,
     errorName: null,
     txHash: null,

@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { AuditEvent, ChargePayload, OrbitCapState, PolicyConfig, TabId } from './types';
+import type {
+  AuditEvent,
+  ChargePayload,
+  OrbitCapState,
+  PolicyActionOutcome,
+  PolicyConfig,
+  TabId,
+} from './types';
 import {
+  DEFAULT_CHARGE_STROOPS,
   DEFAULT_CHARGE_XLM,
   DEFAULT_POLICY,
   formatXlm,
@@ -9,6 +17,7 @@ import {
   runAllowedCharge,
   runAttackSimulation,
   runCustomProbe,
+  runLocalRollingCapDemo,
   unfreezeAgent,
   updatePolicy,
 } from './api';
@@ -67,10 +76,13 @@ export function App() {
         merchantLabel: primary.label,
         destination: primary.address,
         amountXlm: DEFAULT_CHARGE_XLM,
+        amountStroops: DEFAULT_CHARGE_STROOPS,
         method: 'transfer',
       });
       setState(res.state);
-      setPulseSeq((prev) => ({ ...prev, allowed: prev.allowed + 1 }));
+      if (res.event.verdict !== 'unavailable') {
+        setPulseSeq((prev) => ({ ...prev, allowed: prev.allowed + 1 }));
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Allowed charge failed.');
     } finally {
@@ -89,10 +101,13 @@ export function App() {
         merchantLabel: 'Unlisted Rogue',
         destination: state.rogueAddress,
         amountXlm: DEFAULT_CHARGE_XLM,
+        amountStroops: DEFAULT_CHARGE_STROOPS,
         method: 'transfer',
       });
       setState(res.state);
-      setPulseSeq((prev) => ({ ...prev, attack: prev.attack + 1 }));
+      if (res.event.verdict !== 'unavailable') {
+        setPulseSeq((prev) => ({ ...prev, attack: prev.attack + 1 }));
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Attack simulation failed.');
     } finally {
@@ -137,16 +152,20 @@ export function App() {
   }, [state]);
 
   const handleApplyPolicy = useCallback(
-    async (nextPolicy: PolicyConfig) => {
-      if (!state) return;
+    async (nextPolicy: PolicyConfig): Promise<PolicyActionOutcome> => {
+      if (!state) return { ok: false, error: 'State unavailable.' };
       setBusyAction('policy');
       setActionError(null);
-      setPolicyHistory((prev) => [structuredClone(state.policy), ...prev].slice(0, 10));
+      const previousSnapshot = structuredClone(state.policy);
       try {
         const res = await updatePolicy(state, nextPolicy);
+        setPolicyHistory((prev) => [previousSnapshot, ...prev].slice(0, 10));
         setState(res.state);
+        return { ok: true };
       } catch (err) {
-        setActionError(err instanceof Error ? err.message : 'Policy update failed.');
+        const error = err instanceof Error ? err.message : 'Policy update failed.';
+        setActionError(error);
+        return { ok: false, error };
       } finally {
         setBusyAction(null);
       }
@@ -154,17 +173,22 @@ export function App() {
     [state]
   );
 
-  const handleUndoPolicy = useCallback(async () => {
-    if (!state || policyHistory.length === 0) return;
+  const handleUndoPolicy = useCallback(async (): Promise<PolicyActionOutcome> => {
+    if (!state || policyHistory.length === 0) {
+      return { ok: false, error: 'No previous policy to restore.' };
+    }
     const [previous, ...rest] = policyHistory;
     setBusyAction('policy');
     setActionError(null);
-    setPolicyHistory(rest);
     try {
       const res = await updatePolicy(state, previous);
+      setPolicyHistory(rest);
       setState(res.state);
+      return { ok: true };
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Policy undo failed.');
+      const error = err instanceof Error ? err.message : 'Policy undo failed.';
+      setActionError(error);
+      return { ok: false, error };
     } finally {
       setBusyAction(null);
     }
@@ -178,11 +202,13 @@ export function App() {
       try {
         const res = await runCustomProbe(state, payload, asAttack);
         setState(res.state);
-        setPulseSeq((prev) => ({
-          ...prev,
-          allowed: asAttack ? prev.allowed : prev.allowed + 1,
-          attack: asAttack ? prev.attack + 1 : prev.attack,
-        }));
+        if (res.event.verdict !== 'unavailable') {
+          setPulseSeq((prev) => ({
+            ...prev,
+            allowed: asAttack ? prev.allowed : prev.allowed + 1,
+            attack: asAttack ? prev.attack + 1 : prev.attack,
+          }));
+        }
         return res.event;
       } finally {
         setBusyAction(null);
@@ -190,6 +216,14 @@ export function App() {
     },
     [state]
   );
+
+  const handleRunLocalRollingDemo = useCallback((): AuditEvent => {
+    if (!state) throw new Error('State unavailable');
+    const primary = state.policy.allowedMerchants[0] ?? DEFAULT_POLICY.allowedMerchants[0];
+    const res = runLocalRollingCapDemo(state, primary);
+    setState(res.state);
+    return res.event;
+  }, [state]);
 
   if (!state) {
     return (
@@ -212,7 +246,7 @@ export function App() {
       ? 'Live Signed Testnet'
       : state.mode === 'edge-rpc'
         ? 'Live Testnet RPC'
-        : 'Offline Preview';
+        : 'Offline Local Check';
 
   return (
     <div className="app-shell">
@@ -260,7 +294,7 @@ export function App() {
             {state.frozen ? (
               <span className="frozen-header-badge" role="status">
                 <LockIcon />
-                <span>Frozen on-chain</span>
+                <span>{state.freezeTxHash ? 'Frozen on-chain' : 'Frozen (Local)'}</span>
               </span>
             ) : (
               <button
@@ -365,6 +399,7 @@ export function App() {
               onApplyPolicy={handleApplyPolicy}
               onUndoPolicy={handleUndoPolicy}
               onRunCustomCharge={handleRunCustomCharge}
+              onRunLocalRollingDemo={handleRunLocalRollingDemo}
               onNavigateArena={() => setActiveTab('arena')}
             />
           )}

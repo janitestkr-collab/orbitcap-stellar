@@ -4,6 +4,7 @@ target/
 .env
 .env.*
 .keys/
+.local/
 *.key
 *.pem
 .DS_Store

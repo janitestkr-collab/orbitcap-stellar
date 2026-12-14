@@ -2,7 +2,13 @@
 
 On-chain Soroban `__check_auth` spend-policy guard and 1-tx kill switch for autonomous AI agents on Stellar.
 
+**Live Stellar Testnet Console:** [https://orbitcap.quiet-ledger-27a12e8884b5.workers.dev](https://orbitcap.quiet-ledger-27a12e8884b5.workers.dev)
+
 OrbitCap bounds an AI agent's delegated Ed25519 key at the protocol layer: every Machine Payments Protocol (HTTP 402) transfer from a corporate Smart Account must clear the deployed `OrbitCapPolicy` contract before funds move. Prompt-injected rogue payouts (`#4102`), over-cap charges (`#4103`), rolling-window overruns (`#4104`), non-transfer token calls (`#4105`), and post-freeze attempts (`#4101`) abort inside Soroban authorization with `0.00 XLM` outflow.
+
+![OrbitCap Live Arena on Stellar Testnet](docs/screenshots/live-arena-1440.png)
+
+![OrbitCap Kill Switch Barrier](docs/screenshots/live-frozen-1440.png)
 
 ## Deployed Stellar Testnet Contracts
 

@@ -755,14 +755,16 @@ function createInitialOfflineState(): OrbitCapState {
   };
 }
 
-let sandboxOverlayActive = false;
+let sandboxFreezeActive = false;
+let sandboxPolicyOverrideActive = false;
 
 export function resetSandboxOverlay(): void {
-  sandboxOverlayActive = false;
+  sandboxFreezeActive = false;
+  sandboxPolicyOverrideActive = false;
 }
 
 export function isSandboxOverlayActive(): boolean {
-  return sandboxOverlayActive;
+  return sandboxFreezeActive || sandboxPolicyOverrideActive;
 }
 
 function normalizeLiveState(
@@ -1140,7 +1142,7 @@ async function executeLivePreviewRpc(
   }
 
   // If the user applied local-only sandbox overrides in Edge RPC mode, evaluate locally with explicit label.
-  if (currentState.mode === 'edge-rpc' && sandboxOverlayActive) {
+  if (currentState.mode === 'edge-rpc' && isSandboxOverlayActive()) {
     return evaluateLocalPolicyCheck(
       currentState,
       payload,
@@ -1233,7 +1235,7 @@ export async function getOrbitCapState(): Promise<OrbitCapState> {
       fetchJson<Record<string, unknown>>('/api/state', undefined, 12000),
       fetchJson<Record<string, unknown>>('/api/events', undefined, 12000).catch(() => null),
     ]);
-    sandboxOverlayActive = false;
+    resetSandboxOverlay();
     return normalizeLiveState(rawState, rawEvents);
   } catch {
     return createInitialOfflineState();
@@ -1379,7 +1381,7 @@ export async function freezeAgent(currentState: OrbitCapState): Promise<ActionRe
   }
 
   const next = structuredClone(currentState);
-  sandboxOverlayActive = true;
+  sandboxFreezeActive = true;
   next.frozen = true;
   next.freezeTxHash = null;
   next.outflowSinceFreezeXlm = 0;
@@ -1447,11 +1449,12 @@ export async function unfreezeAgent(currentState: OrbitCapState): Promise<Action
   }
 
   const next = structuredClone(currentState);
-  sandboxOverlayActive = false;
+  sandboxFreezeActive = false;
   next.frozen = false;
   next.freezeTxHash = null;
-  const note =
-    'Local Sandbox Restored (0 RPC calls) — local freeze cleared; live RPC preview re-enabled.';
+  const note = sandboxPolicyOverrideActive
+    ? 'Local freeze cleared (0 RPC calls) — local policy override remains active.'
+    : 'Local Sandbox Restored (0 RPC calls) — local freeze cleared; live RPC preview re-enabled.';
   next.runtimeNotice = note;
   const event: AuditEvent = {
     id: `evt-local-unfreeze-${Date.now()}`,
@@ -1534,7 +1537,7 @@ export async function updatePolicy(
   }
 
   const next = structuredClone(currentState);
-  sandboxOverlayActive = true;
+  sandboxPolicyOverrideActive = true;
   next.policy = normalizedPolicy;
   const spent = /^\d+$/.test(next.rollingSpentStroops || '')
     ? BigInt(next.rollingSpentStroops)

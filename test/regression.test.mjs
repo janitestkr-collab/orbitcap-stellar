@@ -497,4 +497,59 @@ test('P2-2: PolicyRulesView clears stale preview result on input change and surf
   // Invalid submit sets builderError and renders it with role="alert"
   assert.ok(src.includes('setBuilderError(`Amount: ${parsedAmount.error}`)'));
   assert.ok(src.includes('{builderError && ('));
+  // R2 P2: Input sequence version guard discards delayed responses when input changed in-flight
+  assert.ok(src.includes('builderInputSeqRef'), 'builderInputSeqRef tracks input version');
+  assert.ok(src.includes('if (builderInputSeqRef.current !== submitSeq) return;'), 'Stale in-flight response discarded');
+});
+
+test('R2-P1: Local policy override survives local freeze->unfreeze without falling back to live chain cap', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
+  globalThis.fetch = async () => {
+    fetchCount += 1;
+    throw new Error('Unexpected live RPC call while local policy override is active');
+  };
+
+  try {
+    const api = await loadTsxModule('apps/web/src/api.ts');
+    api.resetSandboxOverlay();
+    const baseState = makeTestState({ mode: 'edge-rpc', signingEnabled: false });
+
+    // 1. Apply local 0.05 XLM per-tx override
+    const overridden = await api.updatePolicy(baseState, {
+      ...baseState.policy,
+      maxPerTxXlm: 0.05,
+      maxPerTxStroops: '500000',
+    });
+    assert.equal(api.isSandboxOverlayActive(), true);
+    assert.equal(overridden.state.policy.maxPerTxStroops, '500000');
+
+    // 2. Freeze then unfreeze locally
+    const frozen = await api.freezeAgent(overridden.state);
+    assert.equal(frozen.state.frozen, true);
+    const unfrozen = await api.unfreezeAgent(frozen.state);
+    assert.equal(unfrozen.state.frozen, false);
+    assert.equal(api.isSandboxOverlayActive(), true, 'Local policy override must stay active after unfreeze');
+
+    // 3. Probe 0.10 XLM against allowed merchant -> MUST block with #4103 locally with 0 RPC calls
+    const probe = await api.runCustomProbe(
+      unfrozen.state,
+      {
+        amountXlm: 0.1,
+        amountStroops: '1000000',
+        amountInput: '0.10',
+        destination: baseState.policy.allowedMerchants[0].address,
+        merchantLabel: 'Approved Oracle',
+        method: 'transfer',
+      },
+      true
+    );
+    assert.equal(fetchCount, 0, 'Must NOT call live RPC when local policy override is displayed');
+    assert.equal(probe.event.provenance, 'local_policy_check');
+    assert.equal(probe.event.errorCode, '#4103');
+    assert.equal(probe.event.verdict, 'blocked');
+    api.resetSandboxOverlay();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

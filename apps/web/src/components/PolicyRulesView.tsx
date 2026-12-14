@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   AuditEvent,
   CallMethod,
@@ -83,15 +83,19 @@ export function PolicyRulesView({
   const [builderError, setBuilderError] = useState<string | null>(null);
   const [rollingConditionNote, setRollingConditionNote] = useState<string | null>(null);
   const [copiedQuickstart, setCopiedQuickstart] = useState(false);
+  const builderInputSeqRef = useRef(0);
 
   useEffect(() => {
+    builderInputSeqRef.current += 1;
     setMaxPerTx(formatXlmInputExact(state.policy.maxPerTxXlm, state.policy.maxPerTxStroops));
     setRollingCap(formatXlmInputExact(state.policy.rollingCapXlm, state.policy.rollingCapStroops));
     setPeriodLedgers(String(state.policy.periodLedgers));
     setMerchants(state.policy.allowedMerchants);
+    setTestResult(null);
   }, [state.policy]);
 
   const clearBuilderFeedback = () => {
+    builderInputSeqRef.current += 1;
     setTestResult(null);
     setBuilderError(null);
     setRollingConditionNote(null);
@@ -290,6 +294,7 @@ export function PolicyRulesView({
   };
 
   const executeBuilderSubmission = async () => {
+    const submitSeq = builderInputSeqRef.current;
     setTestResult(null);
     setBuilderError(null);
 
@@ -335,6 +340,7 @@ export function PolicyRulesView({
       },
       asAttack
     );
+    if (builderInputSeqRef.current !== submitSeq) return;
     setTestResult(event);
   };
 
@@ -344,6 +350,7 @@ export function PolicyRulesView({
   };
 
   const handleRunRollingDemo = () => {
+    builderInputSeqRef.current += 1;
     setBuilderError(null);
     const evt = onRunLocalRollingDemo();
     setTestResult(evt);

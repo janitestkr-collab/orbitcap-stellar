@@ -553,3 +553,131 @@ test('R2-P1: Local policy override survives local freeze->unfreeze without falli
     globalThis.fetch = originalFetch;
   }
 });
+
+test('R3-P1: Policy signature stays stable across cloned preview/error states and changes on policy or freeze updates', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const { buildPolicySignature } = await loadTsxModule('apps/web/src/components/PolicyRulesView.tsx');
+    const api = await loadTsxModule('apps/web/src/api.ts');
+    api.resetSandboxOverlay();
+    const baseState = makeTestState({ mode: 'edge-rpc', signingEnabled: false });
+    const baseSig = buildPolicySignature(baseState.policy, baseState.frozen);
+
+    // 1. Live RPC 200 ALLOWED returns a cloned state.policy with unchanged values -> identical signature
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ status: 'ALLOWED', ledger: 6249100, remaining: '49000000' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    const allowedRes = await api.runCustomProbe(
+      baseState,
+      {
+        amountXlm: 0.1,
+        amountStroops: '1000000',
+        amountInput: '0.10',
+        destination: baseState.policy.allowedMerchants[0].address,
+        merchantLabel: 'Approved Oracle',
+        method: 'transfer',
+      },
+      false
+    );
+    assert.notEqual(allowedRes.state.policy, baseState.policy, 'State is deep-cloned on preview');
+    assert.equal(
+      buildPolicySignature(allowedRes.state.policy, allowedRes.state.frozen),
+      baseSig,
+      'Allowed preview must preserve policy signature so verdict stays rendered'
+    );
+
+    // 2. Live RPC 200 BLOCKED #4102 -> identical signature
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({ status: 'BLOCKED', code: 4102, error: 'MerchantNotAllowed', ledger: 6249101 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    const blockedRes = await api.runCustomProbe(
+      baseState,
+      {
+        amountXlm: 0.1,
+        amountStroops: '1000000',
+        amountInput: '0.10',
+        destination: baseState.rogueAddress,
+        merchantLabel: 'Unlisted Rogue',
+        method: 'transfer',
+      },
+      true
+    );
+    assert.equal(
+      buildPolicySignature(blockedRes.state.policy, blockedRes.state.frozen),
+      baseSig,
+      'Blocked preview must preserve policy signature so verdict stays rendered'
+    );
+
+    // 3. Simulated RPC 503 Unavailable -> identical signature (Retry button must stay rendered)
+    globalThis.fetch = async () => new Response('Service Unavailable', { status: 503 });
+    const errRes = await api.runCustomProbe(
+      baseState,
+      {
+        amountXlm: 0.1,
+        amountStroops: '1000000',
+        amountInput: '0.10',
+        destination: baseState.policy.allowedMerchants[0].address,
+        merchantLabel: 'Approved Oracle',
+        method: 'transfer',
+      },
+      false
+    );
+    assert.equal(errRes.event.verdict, 'unavailable');
+    assert.equal(
+      buildPolicySignature(errRes.state.policy, errRes.state.frozen),
+      baseSig,
+      'RPC 503 error must preserve policy signature so Retry preview button stays rendered'
+    );
+
+    // 4. Local #4104 rolling demo -> identical signature
+    const rollingDemo = api.runLocalRollingCapDemo(baseState);
+    assert.equal(
+      buildPolicySignature(rollingDemo.state.policy, rollingDemo.state.frozen),
+      baseSig,
+      'Local #4104 demo must preserve policy signature'
+    );
+
+    // 5. Real policy edit OR freeze MUST change policy signature (clears stale results)
+    const updated = await api.updatePolicy(baseState, {
+      ...baseState.policy,
+      maxPerTxXlm: 0.05,
+      maxPerTxStroops: '500000',
+    });
+    const updatedSig = buildPolicySignature(updated.state.policy, updated.state.frozen);
+    assert.notEqual(updatedSig, baseSig, 'Policy edit must change policy signature');
+
+    // Subsequent local #4103 probe under updated policy keeps updatedSig
+    const local4103 = await api.runCustomProbe(
+      updated.state,
+      {
+        amountXlm: 0.1,
+        amountStroops: '1000000',
+        amountInput: '0.10',
+        destination: baseState.policy.allowedMerchants[0].address,
+        merchantLabel: 'Approved Oracle',
+        method: 'transfer',
+      },
+      true
+    );
+    assert.equal(local4103.event.errorCode, '#4103');
+    assert.equal(
+      buildPolicySignature(local4103.state.policy, local4103.state.frozen),
+      updatedSig,
+      'Local #4103 check must keep updated policy signature so verdict stays rendered'
+    );
+
+    const frozen = await api.freezeAgent(updated.state);
+    assert.notEqual(
+      buildPolicySignature(frozen.state.policy, frozen.state.frozen),
+      updatedSig,
+      'Freeze state change must change policy signature'
+    );
+    api.resetSandboxOverlay();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

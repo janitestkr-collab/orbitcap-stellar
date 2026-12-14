@@ -51,6 +51,14 @@ function resultHeadline(event: AuditEvent): string {
   return `Blocked (${event.errorCode || '#4102'}) · ${label}`;
 }
 
+export function buildPolicySignature(policy: PolicyConfig, frozen: boolean): string {
+  const { maxPerTx, rollingCap } = resolvePolicyStroops(policy);
+  const allowlist = policy.allowedMerchants
+    .map((m) => `${m.label.trim()}|${m.address.trim().toUpperCase()}`)
+    .join(',');
+  return `${frozen ? '1' : '0'}:${maxPerTx.toString()}:${rollingCap.toString()}:${policy.periodLedgers}:${allowlist}`;
+}
+
 export function PolicyRulesView({
   state,
   busyAction,
@@ -84,15 +92,19 @@ export function PolicyRulesView({
   const [rollingConditionNote, setRollingConditionNote] = useState<string | null>(null);
   const [copiedQuickstart, setCopiedQuickstart] = useState(false);
   const builderInputSeqRef = useRef(0);
+  const policySignature = buildPolicySignature(state.policy, state.frozen);
+  const prevPolicySigRef = useRef(policySignature);
 
   useEffect(() => {
+    if (prevPolicySigRef.current === policySignature) return;
+    prevPolicySigRef.current = policySignature;
     builderInputSeqRef.current += 1;
     setMaxPerTx(formatXlmInputExact(state.policy.maxPerTxXlm, state.policy.maxPerTxStroops));
     setRollingCap(formatXlmInputExact(state.policy.rollingCapXlm, state.policy.rollingCapStroops));
     setPeriodLedgers(String(state.policy.periodLedgers));
     setMerchants(state.policy.allowedMerchants);
     setTestResult(null);
-  }, [state.policy]);
+  }, [policySignature, state.policy]);
 
   const clearBuilderFeedback = () => {
     builderInputSeqRef.current += 1;

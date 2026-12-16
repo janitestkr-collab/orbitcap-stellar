@@ -1,11 +1,15 @@
 import {createServer,type ServerResponse} from 'node:http'
+import {Readable} from 'node:stream'
 import {existsSync,readFileSync,statSync} from 'node:fs'
 import {extname,resolve,sep} from 'node:path'
 import {fileURLToPath,pathToFileURL} from 'node:url'
 import {Address,Contract,Keypair,scValToNative} from '@stellar/stellar-sdk'
 import {merchant} from '../../packages/mpp-adapter/merchant.ts'
 import {OrbitCapMppAdapter,errorCode,errors} from '../../packages/mpp-adapter/adapter.ts'
-import {addr,amount,encodeConfig,invoke,link,ruleArgs,server,state,view,type Deployment} from '../../packages/mpp-adapter/network.ts'
+import {encodeConfig,invoke,link,rpcUrl,ruleArgs,server,state,type Deployment} from '../../packages/mpp-adapter/network.ts'
+import {stroops} from '../../packages/testnet-rpc/client.ts'
+import {publicApi} from '../../packages/testnet-rpc/public.ts'
+export {stroops}
 
 export const json=(v:unknown)=>JSON.stringify(v,(_,x)=>typeof x==='bigint'?String(x):x,2)
 const defaultManifestPath=fileURLToPath(new URL('../../deployments/testnet.json',import.meta.url))
@@ -66,10 +70,6 @@ export function loadDemo(opts:StartOptions={}){
   const {cfo,agent}=JSON.parse(readFileSync(keysFile,'utf8'))
   return {d,cfo:Keypair.fromSecret(cfo),agent:Keypair.fromSecret(agent),signingEnabled:true}
 }
-export function stroops(value:unknown) {
-  if(typeof value!=='string'||!/^\d{1,18}$/.test(value)||BigInt(value)<1n) throw Error('Expected positive stroop string')
-  return BigInt(value).toString()
-}
 async function events(d:Deployment) {
   const latest=await server.getLatestLedger()
   const result=await server.getEvents({filters:[{type:'contract',contractIds:[d.policy]}],
@@ -83,7 +83,7 @@ export async function start(port=8787,opts:StartOptions={}) {
   const {d,cfo,agent,signingEnabled}=loadDemo(opts)
   const mode=signingEnabled?'signed':'edge-rpc'
   const adapter=signingEnabled&&cfo&&agent?new OrbitCapMppAdapter(d,{cfo,agent}):null
-  const oracle=merchant(d)
+  const oracle=signingEnabled?merchant(d):null
   let busy=false
   let base=''
   const history:unknown[]=[]
@@ -106,10 +106,24 @@ export async function start(port=8787,opts:StartOptions={}) {
         res.setHeader('Access-Control-Allow-Methods','GET,POST,PUT')
         return res.writeHead(204).end()
       }
+      if((!signingEnabled && pathname.startsWith('/api/')) || route==='POST /api/preview' ||
+         route==='GET /api/verify-proofs' || route==='GET /api/mpp/wire'){
+        const headers=new Headers()
+        if(req.headers['content-type']) headers.set('Content-Type',req.headers['content-type'])
+        if(req.headers.authorization) headers.set('Authorization','present')
+        const init:RequestInit & {duplex?:'half'}={method:req.method,headers}
+        if(route==='POST /api/preview'){
+          init.body=Readable.toWeb(req) as ReadableStream<Uint8Array>
+          init.duplex='half'
+        }
+        const out=await publicApi(new Request('http://127.0.0.1'+pathname,init),d,rpcUrl)
+        res.writeHead(out.status,Object.fromEntries(out.headers))
+        return res.end(await out.text())
+      }
       if(route==='GET /api/health') return reply({ok:true,mode,signingEnabled,network:'testnet',account:d.account,policy:d.policy})
-      if(route==='GET /api/state') return reply({...await state(d),mode,signingEnabled})
+      if(route==='GET /api/state') return reply({...await state(d),mode,signingEnabled,enforcePreview:true})
       if(route==='GET /api/events') return reply({events:await events(d),attempts:history,proofs:d.proofs})
-      if(route==='GET /api/mpp/oracle-quote'){
+      if(route==='GET /api/mpp/oracle-quote'&&oracle){
         const out=await oracle(req.headers.authorization)
         res.writeHead(out.status,{...Object.fromEntries(out.headers),'Cache-Control':'no-store'})
         return res.end(await out.text())
@@ -117,7 +131,7 @@ export async function start(port=8787,opts:StartOptions={}) {
       if(req.method==='GET'&&!pathname.startsWith('/api/')){
         if(serveStatic(pathname,res)) return
       }
-      if(!['POST /api/charge','POST /api/freeze','POST /api/unfreeze','POST /api/preview','PUT /api/policy'].includes(route))
+      if(!['POST /api/charge','POST /api/freeze','POST /api/unfreeze','PUT /api/policy'].includes(route))
         return reply({error:'Unknown route'},404)
       if(req.headers['content-type']?.split(';')[0]!=='application/json') return reply({error:'JSON required'},415)
       let raw=''
@@ -128,11 +142,6 @@ export async function start(port=8787,opts:StartOptions={}) {
       const parsed:unknown=JSON.parse(raw||'{}')
       if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)) return reply({error:'Expected JSON object'},400)
       const body=parsed as Record<string,unknown>
-      if(route==='POST /api/preview'){
-        if(typeof body.merchant!=='string') return reply({error:'Invalid Stellar merchant address'},400)
-        const result=await view(d,d.policy,'preview',...ruleArgs(d),addr(body.merchant),amount(stroops(body.amount)))
-        return reply({status:'ALLOWED',remaining:result.value,ledger:result.ledger,mode:'preview'})
-      }
       if(!signingEnabled||!adapter||!cfo){
         return reply({
           error:'Signing keys not configured (running in edge-rpc read + live preview mode). Provide scripts/.keys/testnet.json or deploy locally with `npm run deploy:local` for signed Testnet transactions.',
@@ -143,6 +152,7 @@ export async function start(port=8787,opts:StartOptions={}) {
       if(busy) return reply({error:'Settlement already in progress'},409)
       locked=busy=true
       if(route==='POST /api/charge'){
+        if(body.method!==undefined&&body.method!=='transfer') return reply({error:'Use /api/preview for non-transfer policy checks'},400)
         if(typeof body.scenario!=='string'||!['allowed','rogue','over'].includes(body.scenario)) return reply({error:'Invalid scenario'},400)
         const proof=await adapter.execute(base+'/api/mpp/oracle-quote',body.scenario as 'allowed'|'rogue'|'over')
         history.unshift(proof)
@@ -163,7 +173,6 @@ export async function start(port=8787,opts:StartOptions={}) {
     } catch(e){
       const message=e instanceof Error?e.message:'Request failed'
       const code=errorCode(message)
-      if(code&&route==='POST /api/preview') return reply({status:'BLOCKED',code,error:errors[code],mode:'preview'})
       console.error(route,message.slice(0,320))
       return reply({error:code?errors[code]:'Request failed. Check input and Testnet availability.',code},
         route==='GET /api/mpp/oracle-quote'?401:400)

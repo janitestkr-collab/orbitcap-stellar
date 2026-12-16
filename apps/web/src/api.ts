@@ -9,6 +9,7 @@ import type {
   MerchantEntry,
   OrbitCapState,
   PolicyConfig,
+  ProbePreset,
   VerifiedProof,
 } from './types';
 
@@ -877,6 +878,7 @@ function normalizeLiveState(
   return {
     mode,
     signingEnabled,
+    enforcePreview: rawState.enforcePreview === true,
     frozen,
     freezeTxHash: frozen ? (latestFreezeEvt?.txHash ?? null) : null,
     outflowSinceFreezeXlm: 0,
@@ -1084,6 +1086,19 @@ function createRpcUnavailableResult(
   return { state: next, event };
 }
 
+function runFrozenProbe(current: OrbitCapState): ActionResult {
+  const primary = current.policy.allowedMerchants[0] ?? DEFAULT_POLICY.allowedMerchants[0];
+  const result = evaluateLocalPolicyCheck(
+    { ...current, frozen: true },
+    {
+      merchantLabel: primary.label, destination: primary.address, endpoint: 'Frozen agent check',
+      amountXlm: DEFAULT_CHARGE_XLM, amountStroops: DEFAULT_CHARGE_STROOPS, method: 'transfer',
+    }, true, 'Local freeze scenario. No RPC call or change to the live policy.'
+  );
+  result.state.frozen = current.frozen;
+  return result;
+}
+
 export function runLocalRollingCapDemo(
   currentState: OrbitCapState,
   merchant?: MerchantEntry
@@ -1093,35 +1108,40 @@ export function runLocalRollingCapDemo(
   const simulatedRemaining = maxPerTx > 1n ? maxPerTx - 1n : 0n;
   const simulatedSpent = rollingCap > simulatedRemaining ? rollingCap - simulatedRemaining : rollingCap;
   const attemptStroops = maxPerTx;
-  const note = `Local #4104 cumulative-window demo (0 RPC calls): hypothetical prior spend ${formatStroopsExact(simulatedSpent)} / ${formatStroopsExact(rollingCap)} XLM leaves ${formatStroopsExact(simulatedRemaining)} XLM remaining (< ${formatStroopsExact(maxPerTx)} XLM per-tx cap); attempting ${formatStroopsExact(attemptStroops)} XLM triggers #4104 without altering live vault state.`;
+  const note = `Local window with ${formatStroopsExact(simulatedSpent)} XLM of hypothetical spend. ${formatStroopsExact(simulatedRemaining)} XLM left. No RPC call or change to live balances.`;
 
-  const next = structuredClone(currentState);
-  next.runtimeNotice = note;
+  const result = evaluateLocalPolicyCheck(
+    { ...currentState, remainingStroops: simulatedRemaining.toString() },
+    {
+      endpoint: 'Local cumulative window', merchantLabel: primary.label, destination: primary.address,
+      amountXlm: stroopsToXlm(attemptStroops), amountStroops: attemptStroops.toString(), method: 'transfer',
+    }, true, note
+  );
+  result.state.remainingStroops = currentState.remainingStroops;
+  return result;
+}
 
-  const event: AuditEvent = {
-    id: `evt-local-4104-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-    timestamp: new Date().toISOString(),
-    ledger: currentState.network.ledgerSequence,
-    verdict: 'blocked',
-    provenance: 'local_policy_check',
-    title: 'Rolling Cap #4104 Demo (Local Policy Check)',
-    endpoint: 'Local Cumulative Window Demo',
-    merchantLabel: primary.label,
-    destination: primary.address,
-    amountXlm: stroopsToXlm(attemptStroops),
-    movedXlm: 0,
-    latencyMs: 2,
-    errorCode: '#4104',
-    errorName: 'RollingBudgetExceeded',
-    txHash: null,
-    method: 'transfer',
-    mode: next.mode,
-    executionNote: note,
-  };
-
-  next.events = [event, ...next.events].slice(0, 64);
-  next.lastAttackEvent = event;
-  return { state: next, event };
+// Arena presets are always read-only, including when the API has a signer.
+export async function runRuleProbe(current: OrbitCapState, preset: ProbePreset): Promise<ActionResult> {
+  if (preset === 'frozen' && !current.frozen) return runFrozenProbe(current);
+  const primary = current.policy.allowedMerchants[0] ?? DEFAULT_POLICY.allowedMerchants[0];
+  let amountStroops = DEFAULT_CHARGE_STROOPS;
+  if (preset === 'rolling') {
+    const trigger = getRollingCapTrigger(current);
+    if (!trigger.amountStroops) return runLocalRollingCapDemo(current, primary);
+    amountStroops = trigger.amountStroops;
+  }
+  if (preset === 'over') amountStroops = (resolvePolicyStroops(current.policy).maxPerTx + 1n).toString();
+  const method = preset === 'approve' || preset === 'transfer_from' || preset === 'burn' ? preset : 'transfer';
+  const rogue = preset === 'rogue';
+  return runCustomProbe(current, {
+    endpoint: method !== 'transfer' ? `SAC ${method}()` :
+      rogue ? 'Unlisted merchant' : preset === 'over' ? 'Per-transaction cap' :
+      preset === 'frozen' ? 'Frozen agent check' : 'Rolling cap',
+    merchantLabel: rogue ? 'Unlisted Rogue' : primary.label,
+    destination: rogue ? current.rogueAddress : primary.address,
+    amountXlm: stroopsToXlm(amountStroops), amountStroops, method,
+  }, true);
 }
 
 async function executeLivePreviewRpc(
@@ -1132,7 +1152,9 @@ async function executeLivePreviewRpc(
   const started = performance.now();
   const method: CallMethod = payload.method || 'transfer';
 
-  if (method !== 'transfer') {
+  // Older servers only implement preview(account, rule, merchant, amount).
+  // Never send a method they would silently treat as an ordinary transfer.
+  if (method !== 'transfer' && !currentState.enforcePreview) {
     return evaluateLocalPolicyCheck(
       currentState,
       payload,
@@ -1158,6 +1180,7 @@ async function executeLivePreviewRpc(
     const raw = await fetchJson<Record<string, unknown>>('/api/preview', {
       method: 'POST',
       body: JSON.stringify({
+        method,
         merchant: payload.destination.trim(),
         amount: amountStroops.toString(),
       }),
@@ -1167,7 +1190,15 @@ async function executeLivePreviewRpc(
     const next = structuredClone(currentState);
     const rpcLedger = Number(raw.ledger ?? 0) || currentState.network.ledgerSequence;
 
-    const allowed = String(raw.status ?? '').toUpperCase() === 'ALLOWED';
+    if (method !== 'transfer' && (
+      raw.method !== method || raw.entrypoint !== 'enforce' || raw.status !== 'BLOCKED' ||
+      raw.code !== 4105 || raw.error !== 'OnlyTransferAllowed' || !Number.isSafeInteger(raw.ledger) ||
+      Number(raw.ledger) < 1
+    )) throw new Error('Unconfirmed enforcement result');
+    if (raw.status !== 'ALLOWED' && (raw.status !== 'BLOCKED' || !toErrorCode(raw.code))) {
+      throw new Error('Invalid preview result');
+    }
+    const allowed = raw.status === 'ALLOWED';
     const errorCode = allowed ? null : toErrorCode(raw.code);
     const errorName = allowed
       ? null
@@ -1177,8 +1208,9 @@ async function executeLivePreviewRpc(
           ? ERROR_NAMES[Number(errorCode.slice(1))]
           : 'PolicyRejected';
 
-    const previewNote =
-      allowed && raw.remaining !== undefined
+    const previewNote = method !== 'transfer'
+      ? `enforce() rejected ${method} at ledger #${rpcLedger}. Read-only RPC, 0.00 XLM moved.`
+      : allowed && raw.remaining !== undefined
         ? `Live RPC Preview (read-only) — 0.00 XLM moved; simulated remaining ${formatStroopsExact(String(raw.remaining))} XLM @ Ledger #${rpcLedger.toLocaleString()}`
         : LIVE_RPC_PREVIEW_NOTICE;
 
@@ -1193,10 +1225,10 @@ async function executeLivePreviewRpc(
       ledger: rpcLedger,
       verdict: allowed ? 'preview_allowed' : 'blocked',
       provenance: 'live_rpc_preview',
-      title: allowed
-        ? `${payload.merchantLabel} Allowed (Live RPC Preview)`
-        : isAttackContext
-          ? 'Rogue Exfil Blocked (Live RPC Preview)'
+      title: method !== 'transfer'
+        ? `Blocked ${method}()`
+        : allowed
+          ? `${payload.merchantLabel} Allowed (Live RPC Preview)`
           : `${payload.merchantLabel} Blocked (Live RPC Preview)`,
       endpoint:
         payload.endpoint ||
@@ -1246,6 +1278,7 @@ export async function runAllowedCharge(
   currentState: OrbitCapState,
   payload: ChargePayload
 ): Promise<ActionResult> {
+  if (payload.method && payload.method !== 'transfer') return runCustomProbe(currentState, payload, true);
   if (currentState.mode === 'signed' && currentState.signingEnabled) {
     const started = performance.now();
     const proof = await fetchJson<Record<string, unknown>>(
@@ -1287,6 +1320,7 @@ export async function runAttackSimulation(
   currentState: OrbitCapState,
   payload: ChargePayload
 ): Promise<ActionResult> {
+  if (payload.method && payload.method !== 'transfer') return runCustomProbe(currentState, payload, true);
   if (currentState.mode === 'signed' && currentState.signingEnabled) {
     const started = performance.now();
     const isAllowedMerchant = currentState.policy.allowedMerchants.some(

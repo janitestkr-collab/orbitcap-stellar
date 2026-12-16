@@ -1,12 +1,17 @@
 import { useState } from 'react';
-import type { AuditEvent, OrbitCapState, PolicyActionOutcome, PolicyConfig } from '../types';
+import type { AuditEvent, OrbitCapState, PolicyActionOutcome, PolicyConfig, ProbePreset } from '../types';
+import { EvidenceTools } from './EvidenceTools';
 import {
   DEFAULT_CHARGE_XLM,
   DEFAULT_POLICY,
+  MAX_STROOPS,
   formatXlm,
   formatXlmInputExact,
+  getRollingCapTrigger,
+  isSandboxOverlayActive,
   parseXlmToStroops,
   provenanceLabel,
+  resolvePolicyStroops,
   stellarContractUrl,
   stellarTxUrl,
   stroopsToXlm,
@@ -30,6 +35,7 @@ interface FirewallArenaProps {
   onToggleBaseline: (next: boolean) => void;
   onRunAllowed: () => void;
   onRunAttack: () => void;
+  onRunProbe: (preset: ProbePreset) => Promise<AuditEvent>;
   onFreeze: () => void;
   onUnfreeze: () => void;
   onApplyPolicy: (nextPolicy: PolicyConfig) => Promise<PolicyActionOutcome>;
@@ -93,6 +99,7 @@ export function FirewallArena({
   onToggleBaseline,
   onRunAllowed,
   onRunAttack,
+  onRunProbe,
   onFreeze,
   onUnfreeze,
   onApplyPolicy,
@@ -115,6 +122,15 @@ export function FirewallArena({
 
   const allowedEvent = state.lastAllowedEvent;
   const attackEvent = state.lastAttackEvent;
+  const local = state.mode === 'preview' || (state.mode === 'edge-rpc' && isSandboxOverlayActive());
+  const localMethod = local || !state.enforcePreview;
+  const replay = () => {
+    if (attackEvent?.preset) return void onRunProbe(attackEvent.preset);
+    if (attackEvent?.method && attackEvent.method !== 'transfer') {
+      return void onRunProbe(attackEvent.method);
+    }
+    onRunAttack();
+  };
   const primaryMerchant = state.policy.allowedMerchants[0] ?? DEFAULT_POLICY.allowedMerchants[0];
 
   const syncInputsFromPolicy = (policy: PolicyConfig) => {
@@ -392,7 +408,10 @@ export function FirewallArena({
                   )}
                 </div>
                 <div className="stream-item-title">
-                  {attackEvent?.title || 'Rogue Exfil Attempt'}
+                  {busyAction === 'custom' ? 'Checking policy…' :
+                    attackEvent?.method && attackEvent.method !== 'transfer'
+                      ? `Token drain via ${attackEvent.method}()`
+                      : attackEvent?.title || 'Rogue Exfil Attempt'}
                 </div>
                 <div className="stream-item-amount stream-item-amount-muted">
                   <span className="tabular-val">
@@ -400,16 +419,33 @@ export function FirewallArena({
                   </span>
                   <ArrowRightIcon />
                   <span className="mono-meta" title={attackEvent?.destination || state.rogueAddress}>
-                    Unlisted {truncateAddress(attackEvent?.destination || state.rogueAddress, 4, 4)}
+                    {attackEvent?.destination && attackEvent.destination !== state.rogueAddress
+                      ? attackEvent.merchantLabel : 'Unlisted'}{' '}
+                    {truncateAddress(attackEvent?.destination || state.rogueAddress, 4, 4)}
                   </span>
                 </div>
                 <div className="stream-item-foot">
-                  <span className="mono-meta">Unlisted destination</span>
+                  <select
+                    className="rule-picker"
+                    aria-label="Run a policy preset"
+                    value=""
+                    disabled={busyAction !== null || state.frozen}
+                    onChange={(e) => { if (e.target.value) void onRunProbe(e.target.value as ProbePreset); }}
+                  >
+                    <option value="" disabled>Test a rule</option>
+                    <option value="frozen">#4101 Frozen (local)</option>
+                    <option value="rogue">#4102 Unlisted{local ? ' (local)' : ''}</option>
+                    <option value="over" disabled={resolvePolicyStroops(state.policy).maxPerTx === MAX_STROOPS}>#4103 Over cap{local ? ' (local)' : ''}</option>
+                    <option value="rolling">#4104 Rolling cap{local || !getRollingCapTrigger(state).canTriggerLive ? ' (local)' : ''}</option>
+                    <option value="approve">#4105 Token drain (approve){localMethod ? ' (local)' : ''}</option>
+                    <option value="transfer_from">#4105 Token drain (transfer_from){localMethod ? ' (local)' : ''}</option>
+                    <option value="burn">#4105 Token burn{localMethod ? ' (local)' : ''}</option>
+                  </select>
                   <button
                     type="button"
                     className="inline-trigger"
-                    onClick={onRunAttack}
-                    disabled={busyAction !== null}
+                    onClick={replay}
+                    disabled={busyAction !== null || state.frozen}
                   >
                     {busyAction === 'attack' ? 'Running…' : 'Replay attack'}
                   </button>
@@ -457,6 +493,13 @@ export function FirewallArena({
                         </span>
                       </div>
                     </div>
+                  ) : busyAction === 'custom' ? (
+                    <div className="verdict-box" role="status">Checking this call…</div>
+                  ) : attackEvent?.verdict === 'preview_allowed' || attackEvent?.verdict === 'local_allowed' ? (
+                    <div className="verdict-box verdict-box-green" role="status">
+                      <div className="verdict-head"><CheckCircleIcon />{allowedHeadline(attackEvent)}</div>
+                      <div className="verdict-sub">{renderTxProof(attackEvent)}</div>
+                    </div>
                   ) : attackEvent?.verdict === 'unavailable' ? (
                     <div className="verdict-box verdict-box-unavailable" role="alert" aria-live="polite">
                       <div className="verdict-head">
@@ -470,7 +513,7 @@ export function FirewallArena({
                         <button
                           type="button"
                           className="inline-trigger"
-                          onClick={onRunAttack}
+                          onClick={replay}
                           disabled={busyAction !== null}
                         >
                           Retry preview
@@ -582,11 +625,12 @@ export function FirewallArena({
             </div>
           )}
 
+          <EvidenceTools />
           <details className="scope-disclosure">
             <summary className="scope-summary">
               <span>On-chain Soroban verification and scope</span>
               <span className="scope-summary-meta">
-                {state.proofs.length} verified Testnet txs ·{' '}
+                {state.proofs.length} recorded Testnet txs ·{' '}
                 {state.mode === 'signed'
                   ? 'Signed Testnet API'
                   : state.mode === 'edge-rpc'
@@ -657,7 +701,7 @@ export function FirewallArena({
 
               {state.proofs.length > 0 && (
                 <div className="verified-proofs-block">
-                  <span className="scope-label">Verified Stellar Testnet proofs</span>
+                  <span className="scope-label">Recorded Stellar Testnet proofs</span>
                   <div className="verified-proofs-row">
                     {state.proofs.map((proof) => (
                       <a

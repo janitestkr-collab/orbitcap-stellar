@@ -50,10 +50,11 @@ Corporate Smart Account (__check_auth) ──▶ OrbitCapPolicy::enforce()
 Native XLM SAC::transfer (only when all 5 checks pass)
 ```
 
-- **`contracts/orbitcap-policy/`**: `#![no_std]` Soroban Rust policy contract (`install`, `enforce`, `preview`, `state`, `freeze_agent`, `unfreeze_agent`, `update_policy`, `uninstall`) with 9 unit tests.
+- **`contracts/orbitcap-policy/`** contains the deployed policy source and 26 deterministic tests, including an independent rolling sum, signed 128-bit boundaries and authority checks.
+- **`packages/testnet-rpc/`** shares the read-only Stellar client, policy simulations, proof verification and MPP trace between Node and the Edge Worker.
 - **`packages/mpp-adapter/`**: Stellar MPP HTTP 402 merchant verifier and smart-account adapter binding `C…` payer auth entries to `signedHash` receipts.
 - **`apps/api/server.ts`**: Loopback-only local Testnet API + static bundle server (`/api/health`, `/api/state`, `/api/events`, `/api/preview`, `/api/charge`, `/api/freeze`, `/api/unfreeze`, `PUT /api/policy`).
-- **`apps/edge-worker/`**: Zero-key Cloudflare Edge Worker (`worker.mjs` + `wrangler.toml`) serving live Soroban Testnet RPC reads, contract events, and `orbitcap-policy::preview` simulations without holding private keys.
+- **`apps/edge-worker/`** serves the console and the same read-only API without private signing keys.
 - **`apps/web/`**: React + Vite firewall console (`Live Arena`, `Policy Rules`, `Audit Feed`) supporting both Live Signed Testnet mode and Live Testnet RPC mode.
 
 ## Quickstart (<60s Judge Verification — Zero Keys, Zero Rust Build)
@@ -66,9 +67,25 @@ npm run demo:judge
 ```
 
 `npm run demo:judge` runs cleanly on any fresh clone with zero `.keys/` and zero Rust build:
-1. Reads [`deployments/testnet.json`](deployments/testnet.json) (read-only) and verifies all 4 deployed Stellar Testnet contracts (`account`, `policy`, `verifier`, native XLM SAC `token`) plus live `accountHash` / `policyHash` WASM hashes via Soroban RPC.
+1. Reads [`deployments/testnet.json`](deployments/testnet.json) and verifies the three WASM contract instance hashes and the built-in native XLM Stellar Asset Contract (SAC).
 2. Verifies all 6 recorded Testnet transaction hashes (`allowed`, `#4102`, `#4103`, `freeze`, `#4101`, `unfreeze`) via `getTransaction` (status, ledger sequence, and Soroban diagnostic contract error codes).
-3. Runs 3 live real-time `orbitcap-policy::preview()` RPC simulations (`allowed`, `#4102`, `#4103`) against the live contract on Stellar Testnet.
+3. Simulates three transfers via `preview()` (allowed, `#4102`, `#4103`) and two non-transfer contexts via `enforce()` (`#4105`).
+
+### Inspect and reproduce the evidence
+
+In **Live Arena**, choose **Test a rule**. The same probes are available in **Policy Rules**. With the public deployment and no sandbox overrides, `approve`, `transfer_from` and `burn` are descriptions passed to the deployed policy's `enforce()` via [simulateTransaction](https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/simulateTransaction) in record mode. The simulation checks policy logic without validating a signer or submitting a token operation. The freeze scenario is local. The rolling scenario uses a hypothetical prior spend when the live balance cannot reach `#4104` before `#4103`. Each result labels its source.
+
+Open **402 MPP Wire Inspector** for a fresh `WWW-Authenticate` challenge from `GET /api/mpp/oracle-quote`. The historical payment used an earlier challenge. `GET /api/mpp/wire` decodes its public Soroban authorization from the transaction envelope and shows the saved merchant receipt for the `signedHash` credential. The receipt is off-chain. Only its transaction reference and the underlying payment can be checked against the ledger.
+
+Choose **Verify chain proofs** for a fresh check of the published deployment, independent of local sandbox changes. **Export JSON** saves the result, including incomplete checks. The same verifier backs `GET /api/verify-proofs` and both commands below.
+
+```bash
+npm run verify:proofs
+npm run --silent verify:proofs -- --json
+```
+
+- [getLedgerEntries](https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/getLedgerEntries) returns the instances, three WASM code entries and stored policy. The verifier recomputes SHA-256 over each WASM, checks the native XLM contract by address and executable type, and compares the active ledger buckets with `state()`. The account and policy pins come from the deployment manifest. The [verifier pin](packages/testnet-rpc/proofs.ts) records the hash observed on Testnet at ledger 6,283,264. This detects subsequent changes without attesting the original build.
+- [getTransaction](https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/getTransaction) must match all six Testnet envelope hashes, operations, ledger numbers and expected outcomes. Each expected failure needs the policy's diagnostic code. RPC history is finite. Missing or expired evidence remains unverified and the CLI exits nonzero.
 
 ### Run the Live Console Locally
 
@@ -94,7 +111,11 @@ npm run demo:signed -- --local
 
 ### Run Tests & Typecheck
 
+Install the root and web dependencies for the API and browser regression tests.
+
 ```bash
+npm ci
+npm --prefix apps/web ci
 npm test
 cargo test
 npm run typecheck
@@ -102,7 +123,7 @@ npm run typecheck
 
 ## Scope
 
-OrbitCap targets Stellar Testnet (Protocol 30) using an OpenZeppelin-compatible Smart Account with delegated Ed25519 signing and native XLM SAC transfers. The Cloudflare Edge deployment (`apps/edge-worker/`) intentionally holds zero signing keys and runs live Soroban RPC reads and `preview()` simulations; run `npm run api` locally to submit signed Testnet transactions.
+OrbitCap targets Stellar Testnet (Protocol 30) using an OpenZeppelin-compatible Smart Account with delegated Ed25519 signing and native XLM SAC transfers. The Cloudflare Edge Worker runs live RPC reads and read-only `preview()` and `enforce()` simulations. Only a separately configured local signer can submit transactions.
 
 ## License
 

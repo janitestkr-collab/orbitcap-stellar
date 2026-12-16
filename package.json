@@ -7,13 +7,14 @@
   },
   "scripts": {
     "demo:judge": "node scripts/demo-judge.mjs",
+    "verify:proofs": "node scripts/verify-proofs.mjs",
     "demo:signed": "node scripts/demo-signed.mjs",
     "deploy:testnet": "node scripts/deploy.mjs",
     "deploy:local": "node scripts/deploy.mjs --local",
     "api": "node apps/api/server.ts",
     "web:dev": "npm --prefix apps/web run dev",
     "web:build": "npm --prefix apps/web run build",
-    "test": "node --test test/regression.test.mjs",
+    "test": "node --test test/regression.test.mjs test/chain-evidence.test.mjs",
     "typecheck": "tsc --noEmit --strict --skipLibCheck --module nodenext --target es2023 --allowImportingTsExtensions apps/api/server.ts"
   },
   "dependencies": {

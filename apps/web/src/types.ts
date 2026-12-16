@@ -20,7 +20,8 @@ export type EventVerdict =
   | 'unfrozen'
   | 'policy_updated';
 
-export type CallMethod = 'transfer' | 'approve' | 'transfer_from';
+export type CallMethod = 'transfer' | 'approve' | 'transfer_from' | 'burn';
+export type ProbePreset = 'frozen' | 'rogue' | 'over' | 'rolling' | Exclude<CallMethod, 'transfer'>;
 
 export interface MerchantEntry {
   id: string;
@@ -73,6 +74,7 @@ export interface AuditEvent {
   errorName: string | null;
   txHash: string | null;
   method: CallMethod;
+  preset?: ProbePreset;
   mode: ConnectionMode;
   executionNote?: string | null;
 }
@@ -90,6 +92,7 @@ export interface NetworkInfo {
 export interface OrbitCapState {
   mode: ConnectionMode;
   signingEnabled: boolean;
+  enforcePreview?: boolean;
   frozen: boolean;
   freezeTxHash: string | null;
   outflowSinceFreezeXlm: number;

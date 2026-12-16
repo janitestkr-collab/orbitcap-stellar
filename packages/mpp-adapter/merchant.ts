@@ -3,9 +3,10 @@ import {Challenge, Credential, Receipt} from 'mppx'
 import {Keypair, Transaction} from '@stellar/stellar-sdk'
 import {randomBytes} from 'node:crypto'
 import {networkPassphrase, server, token, type Deployment} from './network.ts'
+import {price, quoteChallenge} from '../testnet-rpc/wire.ts'
 
 type SignedHash = {type:'signedHash',hash:string,sourceSignature:string}
-export const price='1000000'
+export {price}
 export const payer = (account:string) => 'did:pkh:stellar:testnet:'+account
 
 // The stock verifier parses the payer as a G key. The smart-account extension
@@ -15,14 +16,7 @@ export function merchant(d:Deployment) {
   const secretKey=randomBytes(32).toString('hex')
   const used=new Map<string,number>()
   return async (auth?:string)=>{
-    if(!auth){
-      const challenge=Challenge.fromMethod(charge,{
-        secretKey,realm:'orbitcap.testnet',expires:new Date(Date.now()+180000).toISOString(),
-        request:{currency:token,recipient:d.merchant,amount:price,externalId:randomBytes(8).toString('hex'),
-          methodDetails:{network:'stellar:testnet',credentialTypes:['signedHash']}}
-      })
-      return new Response(null,{status:402,headers:{'WWW-Authenticate':Challenge.serialize(challenge)}})
-    }
+    if(!auth) return quoteChallenge({token,merchant:d.merchant},secretKey)
     const {challenge,payload,source}=Credential.deserialize<SignedHash>(auth)
     const {hash,sourceSignature}=charge.schema.credential.payload.parse(payload) as SignedHash
     const expires=Date.parse(challenge.expires??'')

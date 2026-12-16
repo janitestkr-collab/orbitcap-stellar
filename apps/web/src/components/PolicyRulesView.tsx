@@ -32,7 +32,7 @@ interface PolicyRulesViewProps {
   onApplyPolicy: (nextPolicy: PolicyConfig) => Promise<PolicyActionOutcome>;
   onUndoPolicy: () => Promise<PolicyActionOutcome>;
   onRunCustomCharge: (payload: ChargePayload, asAttack: boolean) => Promise<AuditEvent>;
-  onRunLocalRollingDemo: () => AuditEvent;
+  onRunProbe: (preset: 'frozen' | 'rolling') => Promise<AuditEvent>;
   onNavigateArena: () => void;
 }
 
@@ -66,7 +66,7 @@ export function PolicyRulesView({
   onApplyPolicy,
   onUndoPolicy,
   onRunCustomCharge,
-  onRunLocalRollingDemo,
+  onRunProbe,
   onNavigateArena,
 }: PolicyRulesViewProps) {
   const [maxPerTx, setMaxPerTx] = useState(
@@ -264,7 +264,7 @@ export function PolicyRulesView({
     }
   };
 
-  const applyPreset = (preset: 'allowed' | 'rogue' | 'pertx' | 'rolling' | 'method') => {
+  const applyPreset = (preset: 'allowed' | 'rogue' | 'pertx' | 'rolling' | 'approve' | 'transfer_from') => {
     clearBuilderFeedback();
     const primary = merchants[0] ?? DEFAULT_POLICY.allowedMerchants[0];
     if (preset === 'allowed') {
@@ -301,7 +301,7 @@ export function PolicyRulesView({
       setTestAmount(formatXlmInputExact(DEFAULT_CHARGE_XLM));
       setTestDestination(primary.address);
       setTestMerchantLabel(primary.label);
-      setTestMethod('approve');
+      setTestMethod(preset);
     }
   };
 
@@ -361,10 +361,12 @@ export function PolicyRulesView({
     await executeBuilderSubmission();
   };
 
-  const handleRunRollingDemo = () => {
-    builderInputSeqRef.current += 1;
-    setBuilderError(null);
-    const evt = onRunLocalRollingDemo();
+  const runScenario = async (preset: 'frozen' | 'rolling') => {
+    applyPreset(preset === 'frozen' ? 'allowed' : 'rolling');
+    const submitSeq = builderInputSeqRef.current;
+    const evt = await onRunProbe(preset);
+    if (builderInputSeqRef.current !== submitSeq) return;
+    setTestAmount(formatXlmInputExact(evt.amountXlm));
     setTestResult(evt);
   };
 
@@ -380,10 +382,8 @@ export function PolicyRulesView({
   };
 
   const resultTxUrl = stellarTxUrl(testResult?.txHash);
-  const willRunLocalCheck =
-    testMethod !== 'transfer' ||
-    state.mode === 'preview' ||
-    (state.mode === 'edge-rpc' && isSandboxOverlayActive());
+  const sandbox = state.mode === 'preview' || (state.mode === 'edge-rpc' && isSandboxOverlayActive());
+  const willRunLocalCheck = sandbox || (testMethod !== 'transfer' && !state.enforcePreview);
 
   return (
     <section className="policy-layout" aria-label="Policy Rules and Custom Sandbox">
@@ -548,6 +548,9 @@ export function PolicyRulesView({
             <button type="button" className="preset-chip" onClick={() => applyPreset('allowed')}>
               Allowed {formatXlm(DEFAULT_CHARGE_XLM)}
             </button>
+            <button type="button" className="preset-chip" disabled={busyAction !== null} onClick={() => void runScenario('frozen')}>
+              Frozen #4101{!state.frozen || sandbox ? ' (local)' : ''}
+            </button>
             <button type="button" className="preset-chip" onClick={() => applyPreset('rogue')}>
               Rogue Drain #4102
             </button>
@@ -557,8 +560,11 @@ export function PolicyRulesView({
             <button type="button" className="preset-chip" onClick={() => applyPreset('rolling')}>
               Rolling Cap #4104
             </button>
-            <button type="button" className="preset-chip" onClick={() => applyPreset('method')}>
-              Approve #4105 (Local)
+            <button type="button" className="preset-chip" onClick={() => applyPreset('approve')}>
+              Approve #4105
+            </button>
+            <button type="button" className="preset-chip" onClick={() => applyPreset('transfer_from')}>
+              Transfer from #4105
             </button>
           </div>
 
@@ -568,7 +574,8 @@ export function PolicyRulesView({
               <button
                 type="button"
                 className="btn btn-outline"
-                onClick={handleRunRollingDemo}
+                disabled={busyAction !== null}
+                onClick={() => void runScenario('rolling')}
               >
                 Local #4104 Demo (0 RPC)
               </button>
@@ -606,9 +613,10 @@ export function PolicyRulesView({
                   clearBuilderFeedback();
                 }}
               >
-                <option value="transfer">transfer (Live Soroban preview)</option>
-                <option value="approve">approve (#4105 Local Policy Check)</option>
-                <option value="transfer_from">transfer_from (#4105 Local Policy Check)</option>
+                <option value="transfer">transfer</option>
+                <option value="approve">approve (#4105)</option>
+                <option value="transfer_from">transfer_from (#4105)</option>
+                <option value="burn">burn (#4105)</option>
               </select>
             </div>
           </div>
@@ -656,7 +664,9 @@ export function PolicyRulesView({
               ? 'Simulating on Soroban Testnet…'
               : willRunLocalCheck
                 ? 'Run Local Policy Check (0 RPC calls)'
-                : 'Simulate via Soroban preview()'}
+                : testMethod === 'transfer'
+                   ? 'Simulate via Soroban preview()'
+                   : 'Simulate via Soroban enforce()'}
           </button>
 
           {testResult && (

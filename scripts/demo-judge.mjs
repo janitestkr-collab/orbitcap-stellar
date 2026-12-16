@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import {Address,xdr} from '@stellar/stellar-sdk'
 import {diagnosticCode,errorCode,errors} from '../packages/mpp-adapter/adapter.ts'
 import {addr,amount,link,rpcUrl,ruleArgs,server,state,view} from '../packages/mpp-adapter/network.ts'
+import {previewPolicy} from '../packages/testnet-rpc/client.ts'
+import {verifierHash} from '../packages/testnet-rpc/proofs.ts'
 
 const manifestPath=new URL('../deployments/testnet.json',import.meta.url)
 const d=JSON.parse(readFileSync(manifestPath,'utf8'))
@@ -25,7 +27,7 @@ async function verifyContracts(){
   const expected=[
     {name:'account',id:d.account,wasmHash:d.accountHash,kind:'contractExecutableWasm'},
     {name:'policy',id:d.policy,wasmHash:d.policyHash,kind:'contractExecutableWasm'},
-    {name:'verifier',id:d.verifier,wasmHash:null,kind:'contractExecutableWasm'},
+    {name:'verifier',id:d.verifier,wasmHash:verifierHash,kind:'contractExecutableWasm'},
     {name:'token',id:d.token,wasmHash:null,kind:'contractExecutableStellarAsset'},
   ]
   const res=await server.getLedgerEntries(...expected.map(c=>instanceKey(c.id)))
@@ -112,6 +114,16 @@ async function verifyLivePreviews(){
   assert.equal(over.status,'BLOCKED')
   assert.equal(over.code,4103,`Expected #4103 PerTxLimitExceeded, got ${over.code}`)
   console.log(`  OK over       ${overStroops} stroops -> BLOCKED #${over.code} ${over.error}`)
+
+  for (const method of ['approve','transfer_from']) {
+    const {status,body} = await previewPolicy(d,rpcUrl,{method,merchant:d.merchant,amount:'1000000'})
+    assert.equal(status,200)
+    assert.equal(body.entrypoint,'enforce')
+    assert.equal(body.status,'BLOCKED')
+    assert.equal(body.code,4105)
+    assert.ok(body.ledger>0)
+    console.log(`  OK ${method.padEnd(13)} enforce() -> BLOCKED #4105 ${body.error} @ ledger #${body.ledger}`)
+  }
 }
 
 console.log('OrbitCap 60s Judge Verification (Zero-Key Read-Only Stellar Testnet RPC)')
@@ -122,4 +134,4 @@ await verifyContracts()
 await verifyRecordedProofs()
 await verifyLivePreviews()
 
-console.log('\nPASS: Verified 4 contracts + WASM hashes, 6 recorded Testnet proofs, and 3 live Soroban preview() RPC calls.')
+console.log('\nPASS: Verified 4 contracts + WASM hashes, 6 recorded Testnet proofs, 3 live preview() calls and 2 read-only enforce() checks.')

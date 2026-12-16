@@ -5,6 +5,7 @@ import type {
   OrbitCapState,
   PolicyActionOutcome,
   PolicyConfig,
+  ProbePreset,
   TabId,
 } from './types';
 import {
@@ -17,7 +18,7 @@ import {
   runAllowedCharge,
   runAttackSimulation,
   runCustomProbe,
-  runLocalRollingCapDemo,
+  runRuleProbe,
   unfreezeAgent,
   updatePolicy,
 } from './api';
@@ -195,12 +196,16 @@ export function App() {
   }, [state, policyHistory]);
 
   const handleRunCustomCharge = useCallback(
-    async (payload: ChargePayload, asAttack: boolean): Promise<AuditEvent> => {
+    async (payload: ChargePayload | ProbePreset, asAttack = true): Promise<AuditEvent> => {
       if (!state) throw new Error('State unavailable');
       setBusyAction('custom');
       setActionError(null);
       try {
-        const res = await runCustomProbe(state, payload, asAttack);
+        setBaselineMode(false);
+        const res = typeof payload === 'string'
+          ? await runRuleProbe(state, payload)
+          : await runCustomProbe(state, payload, asAttack);
+        if (typeof payload === 'string') res.event.preset = payload;
         setState(res.state);
         if (res.event.verdict !== 'unavailable') {
           setPulseSeq((prev) => ({
@@ -216,14 +221,6 @@ export function App() {
     },
     [state]
   );
-
-  const handleRunLocalRollingDemo = useCallback((): AuditEvent => {
-    if (!state) throw new Error('State unavailable');
-    const primary = state.policy.allowedMerchants[0] ?? DEFAULT_POLICY.allowedMerchants[0];
-    const res = runLocalRollingCapDemo(state, primary);
-    setState(res.state);
-    return res.event;
-  }, [state]);
 
   if (!state) {
     return (
@@ -376,6 +373,7 @@ export function App() {
               onToggleBaseline={setBaselineMode}
               onRunAllowed={handleRunAllowed}
               onRunAttack={handleRunAttack}
+              onRunProbe={handleRunCustomCharge}
               onFreeze={handleFreeze}
               onUnfreeze={handleUnfreeze}
               onApplyPolicy={handleApplyPolicy}
@@ -399,7 +397,7 @@ export function App() {
               onApplyPolicy={handleApplyPolicy}
               onUndoPolicy={handleUndoPolicy}
               onRunCustomCharge={handleRunCustomCharge}
-              onRunLocalRollingDemo={handleRunLocalRollingDemo}
+              onRunProbe={handleRunCustomCharge}
               onNavigateArena={() => setActiveTab('arena')}
             />
           )}

@@ -1036,7 +1036,13 @@ export function assertReport(
       !allContractsVerified ||
       !policy.verified ||
       h.issues.includes('LEDGER_DRIFT') ||
-      h.issues.includes('RESTORE_REQUIRED')
+      h.issues.includes('RESTORE_REQUIRED') ||
+      h.issues.includes('BALANCE_SIM_MISSING') ||
+      h.issues.includes('BALANCE_SIM_ERROR') ||
+      h.issues.includes('BALANCE_SIM_INVALID') ||
+      h.issues.includes('BALANCE_MISMATCH') ||
+      h.issues.includes('STATE_SIM_MISSING') ||
+      h.issues.includes('STATE_SIM_ERROR')
     ) {
       failReport('health.stateOK=true contradicts contract/policy/drift status')
     }

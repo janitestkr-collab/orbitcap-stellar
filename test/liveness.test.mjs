@@ -402,6 +402,25 @@ test('L06: Exact 120-ledger bucket boundary (excludes period, includes period-1)
   assert.equal(badBal.policy.verified, false)
   assert.ok(badBal.issues.includes('BALANCE_MISMATCH'))
 
+  // Missing balance() simulation -> fails closed (never falls back to storage alone)
+  const missingBal = await checkDependencies(d, snap, simState, null, { targetAt })
+  assert.equal(missingBal.policy.verified, false)
+  assert.equal(missingBal.tokenBalanceOk, false)
+  assert.equal(missingBal.balanceStroops, null)
+  assert.ok(missingBal.issues.includes('BALANCE_SIM_MISSING'))
+
+  // balance() restorePreamble -> fails closed
+  const restoreBal = await checkDependencies(
+    d,
+    snap,
+    simState,
+    { latestLedger: BASE_LEDGER, restorePreamble: { minResourceFee: '100', transactionData: '' } },
+    { targetAt }
+  )
+  assert.equal(restoreBal.policy.verified, false)
+  assert.equal(restoreBal.tokenBalanceOk, false)
+  assert.ok(restoreBal.issues.includes('RESTORE_REQUIRED'))
+
   // restorePreamble -> fails closed
   const restoreSim = { latestLedger: BASE_LEDGER, restorePreamble: { minResourceFee: '100', transactionData: '' } }
   const badRestore = await checkDependencies(d, snap, restoreSim, simBal, { targetAt })

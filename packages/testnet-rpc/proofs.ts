@@ -432,9 +432,16 @@ export async function verifyProofs(
   const stateOK =
     depReport.policy.verified &&
     depReport.accountBindingOk &&
+    depReport.tokenBalanceOk &&
     depReport.contracts.every((c) => c.verified) &&
     !issues.includes('LEDGER_DRIFT') &&
-    !issues.includes('RESTORE_REQUIRED')
+    !issues.includes('RESTORE_REQUIRED') &&
+    !issues.includes('BALANCE_SIM_MISSING') &&
+    !issues.includes('BALANCE_SIM_ERROR') &&
+    !issues.includes('BALANCE_SIM_INVALID') &&
+    !issues.includes('BALANCE_MISMATCH') &&
+    !issues.includes('STATE_SIM_MISSING') &&
+    !issues.includes('STATE_SIM_ERROR')
 
   const baseReport = {
     schema: 'orbitcap.proofs/v2' as const,

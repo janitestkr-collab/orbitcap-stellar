@@ -65,12 +65,14 @@ const PENDING_JOURNAL_STATUSES = new Set([
   'PENDING',
   'PENDING_RECONCILIATION',
   'HASH_MISMATCH',
+  'INCLUDED_UNVERIFIED',
   'SUCCESS_UNVERIFIED',
 ])
 const RESUME_ALLOWED_STATUSES = new Set([
   'SUBMITTING',
   'PENDING',
   'PENDING_RECONCILIATION',
+  'INCLUDED_UNVERIFIED',
   'SUCCESS_UNVERIFIED',
 ])
 
@@ -279,12 +281,26 @@ export async function planRefresh(opts, ctx = {}) {
     simulate(rpcCtx, d, d.token, 'balance', [address(d.account)]).catch(() => null),
   ])
 
+  const stateLedger = parseCanonicalInt(simState?.latestLedger)
+  const balanceLedger = parseCanonicalInt(simBalance?.latestLedger)
+  if (opts.mode !== 'restore') {
+    if (!simState) freshnessIssues.push('STATE_SIM_MISSING')
+    else if (simState.restorePreamble) freshnessIssues.push('STATE_RESTORE_REQUIRED')
+    else if (simState.error) freshnessIssues.push('STATE_SIM_ERROR')
+    else if (stateLedger === null) freshnessIssues.push('STATE_SIM_LEDGER_INVALID')
+
+    if (!simBalance) freshnessIssues.push('BALANCE_SIM_MISSING')
+    else if (simBalance.restorePreamble) freshnessIssues.push('BALANCE_RESTORE_REQUIRED')
+    else if (simBalance.error) freshnessIssues.push('BALANCE_SIM_ERROR')
+    else if (balanceLedger === null) freshnessIssues.push('BALANCE_SIM_LEDGER_INVALID')
+  }
+
   const observedLedgers = [
     rpcHealth.latestLedger,
     parseCanonicalInt(latestInfo?.sequence),
     snapshot.latestLedger,
-    simState?.latestLedger,
-    simBalance?.latestLedger,
+    stateLedger,
+    balanceLedger,
   ].filter((v) => typeof v === 'number' && Number.isSafeInteger(v) && v > 0)
   const ledgerDrift = observedLedgers.length > 0 ? Math.max(...observedLedgers) - Math.min(...observedLedgers) : 0
   if (ledgerDrift > MAX_LEDGER_DRIFT) {
@@ -412,7 +428,7 @@ export async function planRefresh(opts, ctx = {}) {
 
   // Full WASM / policy / account binding / balance integrity check before READY or NOOP
   const contractsAllOk = depReport.contracts.every((c) => c.verified === true)
-  if (!contractsAllOk || !depReport.accountBindingOk || !depReport.policy.verified || depReport.issues.length > 0) {
+  if (!contractsAllOk || !depReport.accountBindingOk || !depReport.tokenBalanceOk || !depReport.policy.verified || depReport.issues.length > 0) {
     const integrityReason =
       depReport.issues[0] ??
       (!contractsAllOk
@@ -979,15 +995,18 @@ export async function pollTransactionHash(txHash, { server, journalPath, baseRec
       continue
     }
     if (tx.status === 'SUCCESS' || tx.status === 'FAILED') {
+      const includedLedger = parseCanonicalInt(tx.ledger)
+      const stage = tx.status === 'SUCCESS' ? 'INCLUDED_UNVERIFIED' : 'FAILED'
       const settled = {
         ...baseRecord,
         txHash,
-        status: tx.status === 'SUCCESS' ? 'SUCCESS_UNVERIFIED' : 'FAILED',
-        ledger: tx.ledger ?? null,
+        status: stage,
+        ledger: includedLedger,
         settledAt: new Date(nowFn()).toISOString(),
       }
       if (journalPath) writeJournal(journalPath, settled)
-      return { status: tx.status, txHash, ledger: tx.ledger ?? null, tx }
+      // Never return raw tx (contains signed envelopeXdr) or emit SUCCESS prior to post-verification (§6.2).
+      return { status: stage, verified: false, txHash, ledger: includedLedger }
     }
     if (nowFn() >= deadline) break
     await sleepFn(2_000)
@@ -1099,8 +1118,39 @@ export async function verifyExtension(txHash, beforePlan, opts = {}) {
     simulate(rpcCtx, d, d.policy, 'state', ruleArgs(d)).catch(() => null),
     simulate(rpcCtx, d, d.token, 'balance', [address(d.account)]).catch(() => null),
   ])
-  if (snap.latestLedger < inclusionLedger) {
+  const snapLedger = parseCanonicalInt(snap?.latestLedger)
+  if (!snap || snapLedger === null || snapLedger < inclusionLedger) {
     return { verified: false, reason: 'SNAPSHOT_BEFORE_INCLUSION' }
+  }
+  if (!simState) {
+    return { verified: false, reason: 'STATE_SIM_MISSING_AFTER' }
+  }
+  if (simState.restorePreamble) {
+    return { verified: false, reason: 'STATE_RESTORE_REQUIRED_AFTER' }
+  }
+  if (simState.error) {
+    return { verified: false, reason: 'STATE_SIM_ERROR_AFTER' }
+  }
+  const simStateLedger = parseCanonicalInt(simState.latestLedger)
+  if (simStateLedger === null || simStateLedger < inclusionLedger) {
+    return { verified: false, reason: 'STATE_SIM_BEFORE_INCLUSION' }
+  }
+  if (!simBalance) {
+    return { verified: false, reason: 'BALANCE_SIM_MISSING_AFTER' }
+  }
+  if (simBalance.restorePreamble) {
+    return { verified: false, reason: 'BALANCE_RESTORE_REQUIRED_AFTER' }
+  }
+  if (simBalance.error) {
+    return { verified: false, reason: 'BALANCE_SIM_ERROR_AFTER' }
+  }
+  const simBalanceLedger = parseCanonicalInt(simBalance.latestLedger)
+  if (simBalanceLedger === null || simBalanceLedger < inclusionLedger) {
+    return { verified: false, reason: 'BALANCE_SIM_BEFORE_INCLUSION' }
+  }
+  const postLedgers = [snapLedger, simStateLedger, simBalanceLedger]
+  if (Math.max(...postLedgers) - Math.min(...postLedgers) > MAX_LEDGER_DRIFT) {
+    return { verified: false, reason: 'LEDGER_DRIFT_AFTER' }
   }
 
   const targetAt = computeTargetAt(nowFn())
@@ -1144,8 +1194,11 @@ export async function verifyExtension(txHash, beforePlan, opts = {}) {
   if (!depReport.policy.verified) {
     return { verified: false, reason: `POLICY_UNVERIFIED_AFTER:${depReport.policy.reason ?? 'unknown'}` }
   }
-  if (depReport.balanceStroops === null) {
+  if (!depReport.tokenBalanceOk || depReport.balanceStroops === null) {
     return { verified: false, reason: 'BALANCE_UNVERIFIED_AFTER' }
+  }
+  if (depReport.issues.length > 0) {
+    return { verified: false, reason: `INTEGRITY_ISSUE_AFTER:${depReport.issues[0]}` }
   }
   if (beforePlan.balanceStroops && depReport.balanceStroops !== beforePlan.balanceStroops) {
     return { verified: false, reason: 'TREASURY_BALANCE_CHANGED_AFTER' }
@@ -1159,6 +1212,48 @@ export async function verifyExtension(txHash, beforePlan, opts = {}) {
     feeCharged: feeCharged.toString(),
     balanceStroops: depReport.balanceStroops,
     afterLifetimes,
+  }
+}
+
+export function publicVerificationSummary(verification) {
+  return {
+    verified: Boolean(verification?.verified),
+    reason: verification?.reason ?? null,
+    inclusionLedger: verification?.inclusionLedger ?? null,
+    latestLedger: verification?.latestLedger ?? null,
+    feeCharged: verification?.feeCharged ?? null,
+    balanceStroops: verification?.balanceStroops ?? null,
+    extendedKeys: verification?.afterLifetimes instanceof Map ? verification.afterLifetimes.size : 0,
+  }
+}
+
+async function verifyRestoreTx(txHash, expectedSource, opts = {}) {
+  const nowFn = opts.now ?? (() => Date.now())
+  const rpcCtx = {
+    rpcUrl: opts.rpcUrl ?? TESTNET_RPC,
+    fetch: opts.fetch,
+    now: nowFn,
+    signal: opts.signal,
+  }
+  const tx = await readRpc('getTransaction', { hash: txHash }, rpcCtx)
+  const ok =
+    tx.status === 'SUCCESS' &&
+    tx.txHash === txHash &&
+    tx.feeBump === false &&
+    typeof tx.envelopeXdr === 'string' &&
+    (() => {
+      const decoded = new Transaction(tx.envelopeXdr, Networks.TESTNET)
+      return (
+        hex(decoded.hash()) === txHash &&
+        decoded.source === expectedSource &&
+        decoded.operations.length === 1 &&
+        decoded.operations[0].type === 'restoreFootprint'
+      )
+    })()
+  return {
+    verified: ok,
+    reason: ok ? null : 'RESTORE_VERIFY_FAILED',
+    ledger: parseCanonicalInt(tx.ledger),
   }
 }
 
@@ -1183,8 +1278,8 @@ export async function resumePending(resumeHash, opts = {}) {
     }
 
     let polled
-    if (existing.status === 'SUCCESS_UNVERIFIED') {
-      polled = { status: 'SUCCESS', txHash: resumeHash, ledger: existing.ledger ?? null }
+    if (existing.status === 'SUCCESS_UNVERIFIED' || existing.status === 'INCLUDED_UNVERIFIED') {
+      polled = { status: 'INCLUDED_UNVERIFIED', verified: false, txHash: resumeHash, ledger: existing.ledger ?? null }
     } else {
       polled = await pollTransactionHash(resumeHash, {
         server,
@@ -1195,12 +1290,13 @@ export async function resumePending(resumeHash, opts = {}) {
       })
     }
 
-    if (polled.status !== 'SUCCESS') {
+    if (polled.status !== 'INCLUDED_UNVERIFIED') {
       return { status: polled.status, verified: false, txHash: resumeHash, ledger: polled.ledger ?? null }
     }
 
     if (existing.op === 'extendFootprintTtl') {
       const verification = await verifyExtension(resumeHash, existing, opts)
+      const summary = publicVerificationSummary(verification)
       if (!verification.verified) {
         writeJournal(journalPath, {
           ...existing,
@@ -1212,8 +1308,9 @@ export async function resumePending(resumeHash, opts = {}) {
           status: 'VERIFICATION_FAILED',
           verified: false,
           txHash: resumeHash,
+          ledger: polled.ledger ?? null,
           reason: verification.reason,
-          verification,
+          verification: summary,
         }
       }
       writeJournal(journalPath, {
@@ -1229,38 +1326,17 @@ export async function resumePending(resumeHash, opts = {}) {
         verified: true,
         txHash: resumeHash,
         ledger: verification.inclusionLedger,
-        verification,
+        verification: summary,
       }
     }
 
-    // Restore post-check: verify tx succeeded with single restoreFootprint op & source
-    const rpcCtx = {
-      rpcUrl: opts.rpcUrl ?? TESTNET_RPC,
-      fetch: opts.fetch,
-      now: nowFn,
-      signal: opts.signal,
-    }
-    const tx = await readRpc('getTransaction', { hash: resumeHash }, rpcCtx)
-    const okRestore =
-      tx.status === 'SUCCESS' &&
-      tx.txHash === resumeHash &&
-      tx.feeBump === false &&
-      typeof tx.envelopeXdr === 'string' &&
-      (() => {
-        const decoded = new Transaction(tx.envelopeXdr, Networks.TESTNET)
-        return (
-          hex(decoded.hash()) === resumeHash &&
-          decoded.source === existing.source &&
-          decoded.operations.length === 1 &&
-          decoded.operations[0].type === 'restoreFootprint'
-        )
-      })()
-    if (!okRestore) {
-      writeJournal(journalPath, { ...existing, status: 'VERIFICATION_FAILED', verifyReason: 'RESTORE_VERIFY_FAILED' })
-      return { status: 'VERIFICATION_FAILED', verified: false, txHash: resumeHash, reason: 'RESTORE_VERIFY_FAILED' }
+    const restoreCheck = await verifyRestoreTx(resumeHash, existing.source, opts)
+    if (!restoreCheck.verified) {
+      writeJournal(journalPath, { ...existing, status: 'VERIFICATION_FAILED', verifyReason: restoreCheck.reason })
+      return { status: 'VERIFICATION_FAILED', verified: false, txHash: resumeHash, ledger: restoreCheck.ledger, reason: restoreCheck.reason }
     }
     writeJournal(journalPath, { ...existing, status: 'VERIFIED', verified: true, verifiedAt: new Date(nowFn()).toISOString() })
-    return { status: 'SUCCESS', verified: true, txHash: resumeHash, ledger: parseCanonicalInt(tx.ledger) }
+    return { status: 'SUCCESS', verified: true, txHash: resumeHash, ledger: restoreCheck.ledger }
   } finally {
     release()
   }
@@ -1325,12 +1401,21 @@ async function runCli() {
     process.exit(approval.exitCode)
   }
   const outcome = await commitPrepared(fullPlan)
-  console.log(JSON.stringify(outcome, null, 2))
-  if (outcome.status !== 'SUCCESS') process.exit(1)
+  // Never print raw tx/signed envelope or SUCCESS before post-verification passes (§6.2).
+  if (outcome.status !== 'INCLUDED_UNVERIFIED') {
+    console.log(
+      JSON.stringify(
+        { status: outcome.status, verified: false, txHash: outcome.txHash, ledger: outcome.ledger ?? null },
+        null,
+        2
+      )
+    )
+    process.exit(1)
+  }
+  const journalPath = resolve('.local/refresh-journal.json')
   if (parsed.mode === 'extend') {
-    const journalPath = resolve('.local/refresh-journal.json')
     const verified = await verifyExtension(outcome.txHash, fullPlan)
-    console.log(JSON.stringify(verified, null, 2))
+    const summary = publicVerificationSummary(verified)
     const existing = readJournal(journalPath)
     if (existing && existing.txHash === outcome.txHash) {
       writeJournal(journalPath, {
@@ -1340,7 +1425,44 @@ async function runCli() {
         verifyReason: verified.reason,
       })
     }
+    console.log(
+      JSON.stringify(
+        {
+          status: verified.verified ? 'SUCCESS' : 'VERIFICATION_FAILED',
+          txHash: outcome.txHash,
+          ledger: verified.inclusionLedger ?? outcome.ledger ?? null,
+          ...summary,
+        },
+        null,
+        2
+      )
+    )
     if (!verified.verified) process.exit(1)
+  } else {
+    const restoreCheck = await verifyRestoreTx(outcome.txHash, fullPlan.source)
+    const existing = readJournal(journalPath)
+    if (existing && existing.txHash === outcome.txHash) {
+      writeJournal(journalPath, {
+        ...existing,
+        status: restoreCheck.verified ? 'VERIFIED' : 'VERIFICATION_FAILED',
+        verified: restoreCheck.verified,
+        verifyReason: restoreCheck.reason,
+      })
+    }
+    console.log(
+      JSON.stringify(
+        {
+          status: restoreCheck.verified ? 'SUCCESS' : 'VERIFICATION_FAILED',
+          verified: restoreCheck.verified,
+          txHash: outcome.txHash,
+          ledger: restoreCheck.ledger ?? outcome.ledger ?? null,
+          reason: restoreCheck.reason,
+        },
+        null,
+        2
+      )
+    )
+    if (!restoreCheck.verified) process.exit(1)
   }
 }
 

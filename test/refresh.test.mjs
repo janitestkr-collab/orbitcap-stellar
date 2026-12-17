@@ -27,8 +27,10 @@ import {
   confirmPlan,
   parseRefreshArgs,
   planRefresh,
+  pollTransactionHash,
   prepareExtension,
   prepareRestore,
+  publicVerificationSummary,
   resumePending,
   verifyExtension,
 } from '../scripts/refresh-testnet-proofs.mjs'
@@ -968,4 +970,133 @@ test('R07: Rejects simulation-only failure (no tx hash), wrong treasury balance 
   )
 
   assert.equal(readFileSync('deployments/testnet.json', 'utf8'), beforeManifest)
+})
+
+test('R08: fails closed on missing/stale/restore balance() or state() simulations and never emits signed envelope or premature SUCCESS', async () => {
+  const fakeCfo = Keypair.random()
+  const { d, wasms } = makeUnitDeployment({ cfo: fakeCfo.publicKey() })
+  const opts = parseRefreshArgs(['--extend-to', '777600', '--below', '518400', '--max-fee-stroops', '350000000'])
+
+  const wrapSimFetch = (baseFetch, { dropBalance = false, balanceRestore = false, stateLedgerOverride = null, balanceLedgerOverride = null } = {}) =>
+    async (url, init) => {
+      const { method, params } = JSON.parse(init.body)
+      if (method === 'simulateTransaction') {
+        const tx = new Transaction(params.transaction, Networks.TESTNET)
+        const fn = tx.operations[0].func.value.functionName.toString()
+        if (fn === 'balance' && dropBalance) {
+          throw new Error('simulated balance RPC failure')
+        }
+        const res = await baseFetch(url, init)
+        const json = await res.json()
+        if (fn === 'balance' && balanceRestore) {
+          json.result = { latestLedger: json.result.latestLedger, restorePreamble: { minResourceFee: '100', transactionData: '' } }
+        }
+        if (fn === 'state' && stateLedgerOverride !== null) json.result.latestLedger = stateLedgerOverride
+        if (fn === 'balance' && balanceLedgerOverride !== null) json.result.latestLedger = balanceLedgerOverride
+        return Response.json(json)
+      }
+      return baseFetch(url, init)
+    }
+
+  // 1. planRefresh HOLDs when balance() is missing
+  const heldPlan = await planRefresh(opts, {
+    deployment: d,
+    now: () => NOW_MS,
+    fetch: wrapSimFetch(makePlanFetch(d, wasms, make8KeyTtlMap()), { dropBalance: true }),
+  })
+  assert.equal(heldPlan.status, 'HOLD')
+  assert.equal(heldPlan.reason, 'BALANCE_SIM_MISSING')
+
+  // 2. verifyExtension rejects all 4 invalid post-extension simulation cases
+  const keysMap = buildKeys(d)
+  const items = ['policy.code'].map((id) => ({
+    id,
+    ledgerKey: keysMap.get(id),
+    keyHash: createHash('sha256').update(keysMap.get(id).toXDR()).digest('hex').slice(0, 16),
+    before: make8KeyTtlMap()[id],
+    estimatedAfter: BASE_LEDGER + 777_600,
+  }))
+  const prep = await prepareExtension(d, items, 777_600, {
+    server: makeMockServer(),
+    maxFeeStroops: 350_000_000n,
+    availableBalanceStroops: 1_000_000_000n,
+  })
+  prep.preparedTx.sign(fakeCfo)
+  const txHash = prep.txHash
+  const envXdr = prep.preparedTx.toEnvelope().toXDR('base64')
+  const resXdr = makeExtendSuccessResultXdr(BigInt(prep.feeStroops))
+  const beforePlan = {
+    source: d.cfo,
+    extendTo: 777_600,
+    feeStroops: prep.feeStroops,
+    maxFeeStroops: '350000000',
+    balanceStroops: '2498000000',
+    keys: prep.keys,
+    lifetimes: DEPENDENCY_KEYS.map((id) => ({ id, liveUntil: make8KeyTtlMap()[id] })),
+  }
+  const afterMap = { ...make8KeyTtlMap(), 'policy.code': BASE_LEDGER + 777_600 + 10 }
+  const makeVerifyFetch = (simOpts) => {
+    const wrapped = wrapSimFetch(makePlanFetch(d, wasms, afterMap, { ledger: BASE_LEDGER + 1 }), simOpts)
+    return async (url, init) => {
+      const { method } = JSON.parse(init.body)
+      if (method === 'getTransaction') {
+        return Response.json({
+          jsonrpc: '2.0',
+          id: 1,
+          result: { status: 'SUCCESS', txHash, ledger: BASE_LEDGER, feeBump: false, latestLedger: BASE_LEDGER + 1, envelopeXdr: envXdr, resultXdr: resXdr },
+        })
+      }
+      return wrapped(url, init)
+    }
+  }
+
+  for (const [simOpts, expectedReason] of [
+    [{ stateLedgerOverride: BASE_LEDGER - 10 }, 'STATE_SIM_BEFORE_INCLUSION'],
+    [{ balanceLedgerOverride: BASE_LEDGER - 10 }, 'BALANCE_SIM_BEFORE_INCLUSION'],
+    [{ dropBalance: true }, 'BALANCE_SIM_MISSING_AFTER'],
+    [{ balanceRestore: true }, 'BALANCE_RESTORE_REQUIRED_AFTER'],
+  ]) {
+    const v = await verifyExtension(txHash, beforePlan, { deployment: d, now: () => NOW_MS, fetch: makeVerifyFetch(simOpts) })
+    assert.equal(v.verified, false)
+    assert.equal(v.reason, expectedReason)
+  }
+
+  // 3. pollTransactionHash strips raw tx/envelopeXdr/signatures and never emits SUCCESS before verifyExtension
+  const dir = mkdtempSync(join(tmpdir(), 'orbitcap-r08-'))
+  try {
+    const journalPath = join(dir, 'refresh-journal.json')
+    const polled = await pollTransactionHash(txHash, {
+      server: {
+        async getTransaction() {
+          return {
+            status: 'SUCCESS',
+            txHash,
+            ledger: BASE_LEDGER,
+            envelopeXdr: { tx: { signatures: [{ signature: 'SECRET_SIG_BYTES' }] }, raw: envXdr },
+          }
+        },
+      },
+      journalPath,
+      baseRecord: { op: 'extendFootprintTtl', source: d.cfo },
+      nowFn: () => NOW_MS,
+      sleepFn: async () => {},
+    })
+    assert.equal(polled.status, 'INCLUDED_UNVERIFIED')
+    assert.equal(polled.verified, false)
+    assert.equal('tx' in polled, false)
+    const serialized = JSON.stringify(polled)
+    assert.equal(serialized.includes('SUCCESS'), false)
+    assert.equal(serialized.includes('envelopeXdr'), false)
+    assert.equal(serialized.includes('signatures'), false)
+    assert.equal(serialized.includes('SECRET_SIG_BYTES'), false)
+    const saved = JSON.parse(readFileSync(journalPath, 'utf8'))
+    assert.equal(saved.status, 'INCLUDED_UNVERIFIED')
+    assert.equal(JSON.stringify(saved).includes('SUCCESS'), false)
+
+    const summary = publicVerificationSummary({ verified: false, reason: 'BALANCE_SIM_MISSING_AFTER', tx: { envelopeXdr: envXdr } })
+    assert.equal('tx' in summary, false)
+    assert.equal(JSON.stringify(summary).includes('envelopeXdr'), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

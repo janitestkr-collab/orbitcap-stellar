@@ -49,6 +49,7 @@ export interface DependencyReport {
   policy: PolicyCheck
   dependencies: Lifetime[]
   accountBindingOk: boolean
+  tokenBalanceOk: boolean
   balanceStroops: string | null
   issues: string[]
 }
@@ -484,25 +485,26 @@ export async function checkDependencies(
     }
   }
 
-  // 2. Check balance simulation + token.balance persistent entry
+  // 2. Check balance simulation + token.balance persistent entry (fail closed if balance() is missing/error/restore)
   let balanceStroops: string | null = null
   let simBalanceVal: bigint | null = null
-  if (simBalance) {
-    if (simBalance.restorePreamble) {
-      issues.push('RESTORE_REQUIRED')
-    } else if (!simBalance.error) {
-      try {
-        const rawBal = simulationValue(simBalance)
-        if (typeof rawBal === 'bigint' && rawBal >= 0n) {
-          simBalanceVal = rawBal
-          balanceStroops = rawBal.toString()
-        }
-      } catch {
+  if (!simBalance) {
+    if (snapshot) issues.push('BALANCE_SIM_MISSING')
+  } else if (simBalance.restorePreamble) {
+    issues.push('RESTORE_REQUIRED')
+  } else if (!simBalance.error) {
+    try {
+      const rawBal = simulationValue(simBalance)
+      if (typeof rawBal === 'bigint' && rawBal >= 0n) {
+        simBalanceVal = rawBal
+      } else {
         issues.push('BALANCE_SIM_INVALID')
       }
-    } else {
-      issues.push('BALANCE_SIM_ERROR')
+    } catch {
+      issues.push('BALANCE_SIM_INVALID')
     }
+  } else {
+    issues.push('BALANCE_SIM_ERROR')
   }
 
   let tokenBalanceOk = false
@@ -523,11 +525,13 @@ export async function checkDependencies(
         nativeBal.amount >= 0n &&
         nativeBal.authorized === true
       ) {
-        if (simBalanceVal !== null && simBalanceVal !== nativeBal.amount) {
+        if (simBalanceVal === null) {
+          balanceStroops = null
+        } else if (simBalanceVal !== nativeBal.amount) {
           issues.push('BALANCE_MISMATCH')
         } else {
           tokenBalanceOk = true
-          if (balanceStroops === null) balanceStroops = nativeBal.amount.toString()
+          balanceStroops = simBalanceVal.toString()
         }
       } else {
         issues.push('TOKEN_BALANCE_INVALID')
@@ -633,6 +637,8 @@ export async function checkDependencies(
   let policy: PolicyCheck
   if (!snapshot || !simState || simState.error || simState.restorePreamble) {
     if (simState?.restorePreamble) issues.push('RESTORE_REQUIRED')
+    else if (snapshot && !simState) issues.push('STATE_SIM_MISSING')
+    else if (snapshot && simState?.error) issues.push('STATE_SIM_ERROR')
     policy = {
       ...policyBase,
       reason: simState?.restorePreamble
@@ -735,6 +741,7 @@ export async function checkDependencies(
     policy,
     dependencies,
     accountBindingOk,
+    tokenBalanceOk,
     balanceStroops,
     issues,
   }

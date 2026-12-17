@@ -6,6 +6,8 @@ An AI agent requests the same `0.10 XLM` payment to the same approved merchant t
 
 **Live Stellar Testnet Console:** [https://orbitcap.quiet-ledger-27a12e8884b5.workers.dev](https://orbitcap.quiet-ledger-27a12e8884b5.workers.dev)
 
+**Demo Video (1:12, 1080p):** [https://youtu.be/H5GUFtrZ4wM](https://youtu.be/H5GUFtrZ4wM)
+
 ![Same signed payment intent before and after a one-transaction freeze on Stellar Testnet.](docs/screenshots/same-call-1440.png)
 
 ## One-Line Public Check & Independent CLI Verification

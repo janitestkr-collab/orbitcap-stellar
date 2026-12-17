@@ -1,156 +1,431 @@
-import {Address, Asset, Contract, Networks, scValToNative, xdr} from '@stellar/stellar-sdk/base'
-import type {Api} from '@stellar/stellar-sdk/rpc'
-import d from '../../deployments/testnet.json' with {type:'json'}
-import {readRpc, ruleArgs, simulate, simulationValue, TESTNET_RPC} from './client.ts'
-import {checkTransaction, hex, proofKeys} from './transactions.ts'
+// OrbitCap v3 unified proof verifier (schema: orbitcap.proofs/v2).
+// Shared identically by Node API, Cloudflare Edge Worker, and CLI.
+import { Networks } from '@stellar/stellar-sdk/base'
+import type { Api } from '@stellar/stellar-sdk/rpc'
+import defaultDeployment from '../../deployments/testnet.json' with { type: 'json' }
+import defaultPins from '../../deployments/proof-pins.json' with { type: 'json' }
+import defaultWitness from '../../deployments/witness/testnet-6248300.json' with { type: 'json' }
+import {
+  EXPECTED_PROTOCOL_VERSION,
+  TESTNET_HORIZON,
+  TESTNET_RPC,
+  TransportError,
+  address,
+  createBudget,
+  parseCanonicalInt,
+  readRpc,
+  ruleArgs,
+  simulate,
+  type RawGetHealthResponse,
+  type RawGetNetworkResponse,
+  type RpcContext,
+} from './client.ts'
+import { resolveProof, type HorizonRootState } from './history.ts'
+import {
+  MAX_LEDGER_DRIFT,
+  VERIFIER_WASM_HASH,
+  buildKeys,
+  checkDependencies,
+  measureWindow,
+  type ClockEstimate,
+  type DeploymentWithHashes,
+  type TxWindowBound,
+} from './liveness.ts'
+import {
+  PROOF_KEYS,
+  classify,
+  computeTargetAt,
+  isHex64,
+  resolveBuildCommit,
+  type Report,
+  type TxRow,
+} from './report.ts'
+import {
+  verifyWitnessBundle,
+  type DeploymentWithProofs,
+  type ProofPins,
+  type WitnessBundle,
+} from './witness.ts'
 
-// Verifier instance at Testnet ledger 6283264. A prior pin is essential:
-// comparing the remote bytecode only to the same response cannot detect drift.
-export const verifierHash = '60e8798db610bdaf3370d39ebda56ee1dc2c15ce1c3a9e28b528bfa24a06b477'
-const pins = {
-  account:d.accountHash, policy:d.policyHash, verifier:verifierHash, token:null,
+export const verifierHash = VERIFIER_WASM_HASH
+
+export interface VerifyProofsOptions {
+  ctx?: RpcContext
+  deployment?: DeploymentWithProofs & DeploymentWithHashes
+  pins?: ProofPins
+  witness?: Uint8Array | string | WitnessBundle
+  mode?: 'auto' | 'rpc-only' | 'offline'
+  buildCommit?: string | null
 }
-const roles = Object.keys(pins) as (keyof typeof pins)[]
-const contracts = roles.map(key => {
-  const expectedHash = pins[key]
-  const instanceKey = new Contract(d[key]).getFootprint().toXDR('base64')
-  const codeKey = expectedHash && xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode({
-    hash:xdr.Hash.fromXDR(expectedHash, 'hex'),
-  })).toXDR('base64')
-  return {key, address:d[key], expectedHash, instanceKey, codeKey}
-})
-const stateKey = xdr.LedgerKey.contractData(new xdr.LedgerKeyContractData({
-  contract:new Address(d.policy).toScAddress(), key:xdr.ScVal.scvVec(ruleArgs(d)),
-  durability:xdr.ContractDataDurability.persistent,
-})).toXDR('base64')
-const keys = [stateKey, ...contracts.flatMap(c => c.codeKey ? [c.instanceKey, c.codeKey] : [c.instanceKey])]
 
-type Snapshot = Api.RawGetLedgerEntriesResponse
-function liveEntry(snapshot: Snapshot, key: string) {
-  const matches = snapshot.entries?.filter(e => e.key === key)
-  if (matches?.length !== 1) throw new Error('Expected a single ledger entry')
-  const [entry] = matches
-  if (entry.liveUntilLedgerSeq === undefined || entry.liveUntilLedgerSeq < snapshot.latestLedger ||
-      (entry.lastModifiedLedgerSeq ?? 0) > snapshot.latestLedger)
-    throw new Error('Invalid ledger lifetime')
-  return {value:xdr.LedgerEntryData.fromXDR(entry.xdr, 'base64'), liveUntil:entry.liveUntilLedgerSeq}
+function readLedgerSet(values: Array<number | null | undefined>): {
+  max: number | null
+  drift: number
+} {
+  const valid = values.filter((v): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0)
+  if (valid.length === 0) return { max: null, drift: 0 }
+  const max = Math.max(...valid)
+  const min = Math.min(...valid)
+  return { max, drift: max - min }
 }
 
-function contractData(snapshot: Snapshot, key: string, address: string) {
-  const {value, liveUntil} = liveEntry(snapshot, key)
-  if (value.type !== 'contractData') throw new Error('Expected contract data')
-  const entry = value.contractData
-  if (Address.fromScAddress(entry.contract).toString() !== address ||
-      entry.durability.value !== xdr.ContractDataDurability.persistent.value)
-    throw new Error('Unexpected contract storage key')
-  return {entry, liveUntil}
-}
+export async function verifyProofs(
+  urlOrOpts: string | VerifyProofsOptions = {}
+): Promise<Report> {
+  const opts: VerifyProofsOptions =
+    typeof urlOrOpts === 'string' ? { ctx: { rpcUrl: urlOrOpts } } : urlOrOpts
+  const d = (opts.deployment ?? defaultDeployment) as DeploymentWithProofs & DeploymentWithHashes
+  const pins = (opts.pins ?? defaultPins) as ProofPins
+  const witnessInput = opts.witness ?? (defaultWitness as unknown as WitnessBundle)
+  const mode = opts.mode ?? 'auto'
+  const nowFn = opts.ctx?.now ?? (() => Date.now())
+  const startMs = nowFn()
+  const checkedAt = new Date(startMs).toISOString()
+  const targetAt = computeTargetAt(startMs)
+  const buildCommit = resolveBuildCommit(opts.buildCommit ?? null)
 
-async function checkContract(c: typeof contracts[number], snapshot: Snapshot | null) {
-  const {key, address, expectedHash} = c
-  const base = {key, address, expectedHash, hash:null, codeHash:null, verified:false, executable:null}
-  if (!snapshot) return {...base, reason:'Ledger RPC unavailable'}
-  try {
-    const {entry, liveUntil} = contractData(snapshot, c.instanceKey, address)
-    if (entry.key.type !== 'scvLedgerKeyContractInstance' || entry.val.type !== 'scvContractInstance')
-      throw new Error('Expected contract instance')
-    const executable = entry.val.instance.executable
-    const actual = {...base, liveUntil, executable:executable.type}
-    if (key === 'token') {
-      const verified = executable.type === 'contractExecutableStellarAsset' &&
-        address === Asset.native().contractId(Networks.TESTNET)
-      return {...actual, verified, reason:verified ? null : 'Unexpected native asset contract'}
+  const ctx: RpcContext = {
+    rpcUrl: opts.ctx?.rpcUrl ?? TESTNET_RPC,
+    horizonUrl: opts.ctx?.horizonUrl ?? TESTNET_HORIZON,
+    signal: opts.ctx?.signal,
+    fetch: opts.ctx?.fetch,
+    now: nowFn,
+    callTimeoutMs: opts.ctx?.callTimeoutMs,
+    totalBudgetMs: opts.ctx?.totalBudgetMs,
+    budget: opts.ctx?.budget ?? createBudget(startMs, opts.ctx?.totalBudgetMs),
+  }
+
+  // 1. Always verify pinned witness bundle locally first.
+  const witnessCheck = await verifyWitnessBundle(witnessInput, pins, d)
+  const issues: string[] = []
+  if (!witnessCheck.ok) {
+    issues.push(witnessCheck.reason ?? 'WITNESS_SHA_MISMATCH')
+  }
+
+  const firstProof = Math.min(...PROOF_KEYS.map((k) => d.proofs[k].ledger))
+
+  // 2. Explicit offline mode: zero network requests.
+  if (mode === 'offline') {
+    if (witnessCheck.ok) issues.push('OFFLINE_MODE')
+    const depReport = await checkDependencies(d, null, null, null, { latestLedger: null, clock: null, targetAt })
+    const horizonState: HorizonRootState = { checked: false, ok: false, conflict: false, reason: null, window: null }
+    const transactions: TxRow[] = []
+    for (const key of PROOF_KEYS) {
+      const outcome = await resolveProof(key, ctx, {
+        d,
+        pins,
+        witnessRow: witnessCheck.rows.get(key) ?? null,
+        witnessOk: witnessCheck.ok,
+        rpcHealth: null,
+        horizonState,
+        mode: 'offline',
+      })
+      transactions.push(outcome.row)
     }
-    if (executable.type !== 'contractExecutableWasm' || !c.codeKey)
-      return {...actual, reason:'Expected a WASM executable'}
-    const hash = executable.wasmHash.toXDR('hex')
-    if (hash !== expectedHash) return {...actual, hash, reason:'Instance hash mismatch'}
-    const code = liveEntry(snapshot, c.codeKey)
-    if (code.value.type !== 'contractCode' || code.value.contractCode.hash.toXDR('hex') !== hash)
-      return {...actual, hash, reason:'Code entry mismatch'}
-    const bytes = new Uint8Array(code.value.contractCode.code)
-    const codeHash = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
-    const verified = codeHash === hash
-    return {...actual, hash, codeHash, byteLength:bytes.length, codeLiveUntil:code.liveUntil, verified,
-      reason:verified ? null : 'WASM bytecode digest mismatch'}
-  } catch {
-    return {...base, reason:'Missing, expired or invalid contract entry'}
+    const baseReport = {
+      schema: 'orbitcap.proofs/v2' as const,
+      network: 'testnet' as const,
+      buildCommit,
+      manifestId: pins.manifestId,
+      witnessSha256: witnessCheck.sha256 || pins.witnessSha256,
+      checkedAt,
+      validUntil: null,
+      ledger: null,
+      contracts: depReport.contracts,
+      policy: depReport.policy,
+      dependencies: depReport.dependencies,
+      transactions,
+      sameRoot: witnessCheck.sameRoot,
+      health: {
+        rpc: null,
+        horizon: null,
+        networkOK: false,
+        stateOK: false,
+        oldestProofMargin: null,
+        shortestKey: null,
+        minLeft: null,
+        targetAt,
+        coversTarget: null,
+        freshness: 'unknown' as const,
+        issues,
+      },
+    }
+    const verdict = classify(baseReport, nowFn())
+    return { ...baseReport, ...verdict }
   }
-}
 
-interface PolicyStorage {
-  buckets:Record<string, bigint>
-  spent:bigint
-  frozen:boolean
-  config:{
-    token:string, cfo:string, allowed_merchants:string[], period_ledgers:number,
-    max_per_tx:bigint, rolling_limit:bigint,
+  // 3. Online prerequisites (max concurrency 3 per §4.1)
+  const keys = buildKeys(d)
+  const encodedKeys = Array.from(keys.values()).map((k) => k.toXDR('base64'))
+
+  let networkInfo: RawGetNetworkResponse | null = null
+  let rpcHealth: RawGetHealthResponse | null = null
+  let snapshot: Api.RawGetLedgerEntriesResponse | null = null
+  let simState: Api.RawSimulateTransactionResponse | null = null
+  let simBalance: Api.RawSimulateTransactionResponse | null = null
+  let deadlineHit = false
+
+  const captureErr = (err: unknown) => {
+    if (err instanceof TransportError && (err.code === 'DEADLINE_EXCEEDED' || err.code === 'ABORTED')) {
+      deadlineHit = true
+    }
+    return null
   }
-}
 
-function checkPolicy(snapshot: Snapshot | null, sim: Api.RawSimulateTransactionResponse | null) {
-  const base = {account:d.account, address:d.policy, ruleId:d.ruleId, verified:false, state:null}
-  if (!snapshot || !sim || sim.error) return {...base, reason:'Policy RPC unavailable'}
-  try {
-    const {entry, liveUntil} = contractData(snapshot, stateKey, d.policy)
-    if (entry.key.toXDR('base64') !== xdr.ScVal.scvVec(ruleArgs(d)).toXDR('base64')) throw new Error()
-    const stored = scValToNative(entry.val) as PolicyStorage
-    const live = simulationValue(sim) as PolicyStorage
-    const cfg = stored.config
-    // state() expires stale buckets on read; the persistent value may still
-    // contain them. Reproduce (ledger - period, ledger] at the simulation ledger.
-    let total = 0n, spent = 0n
-    const active:Record<string,bigint> = {}
-    for (const [at, amount] of Object.entries(stored.buckets)) {
-      if (!/^\d+$/.test(at) || Number(at) > snapshot.latestLedger ||
-          typeof amount !== 'bigint' || amount <= 0n) throw new Error()
-      total += amount
-      if (Number(at) <= sim.latestLedger && sim.latestLedger - Number(at) < cfg.period_ledgers) {
-        spent += amount
-        active[at] = amount
+  const [netRes, healthRes, snapRes] = await Promise.all([
+    readRpc('getNetwork', {}, ctx).catch(captureErr),
+    readRpc('getHealth', {}, ctx).catch(captureErr),
+    readRpc('getLedgerEntries', { keys: encodedKeys }, ctx).catch(captureErr),
+  ])
+  networkInfo = netRes
+  rpcHealth = healthRes
+  snapshot = snapRes
+
+  let networkOK = false
+  if (networkInfo) {
+    if (networkInfo.passphrase !== Networks.TESTNET) {
+      issues.push('NETWORK_MISMATCH')
+    } else if (Number(networkInfo.protocolVersion) !== EXPECTED_PROTOCOL_VERSION) {
+      issues.push('UNSUPPORTED_PROTOCOL')
+    } else {
+      networkOK = true
+    }
+  } else {
+    issues.push(deadlineHit ? 'DEADLINE_EXCEEDED' : 'RPC_NETWORK_UNAVAILABLE')
+  }
+
+  if (!deadlineHit && networkOK) {
+    ;[simState, simBalance] = await Promise.all([
+      simulate(ctx, d, d.policy, 'state', ruleArgs(d)).catch(captureErr),
+      simulate(ctx, d, d.token, 'balance', [address(d.account)]).catch(captureErr),
+    ])
+
+    // Check ledger drift (> 6 ledgers -> single re-fetch retry per §4.4)
+    const driftCheck1 = readLedgerSet([
+      rpcHealth?.latestLedger,
+      snapshot?.latestLedger,
+      simState?.latestLedger,
+      simBalance?.latestLedger,
+    ])
+    if (driftCheck1.drift > MAX_LEDGER_DRIFT) {
+      const [snap2, st2, bal2] = await Promise.all([
+        readRpc('getLedgerEntries', { keys: encodedKeys }, ctx).catch(captureErr),
+        simulate(ctx, d, d.policy, 'state', ruleArgs(d)).catch(captureErr),
+        simulate(ctx, d, d.token, 'balance', [address(d.account)]).catch(captureErr),
+      ])
+      if (snap2) snapshot = snap2
+      if (st2) simState = st2
+      if (bal2) simBalance = bal2
+      const driftCheck2 = readLedgerSet([
+        snapshot?.latestLedger,
+        simState?.latestLedger,
+        simBalance?.latestLedger,
+      ])
+      if (driftCheck2.drift > MAX_LEDGER_DRIFT) {
+        issues.push('LEDGER_DRIFT')
       }
     }
-    const state = {
-      cfo:cfg.cfo, token:cfg.token, merchants:cfg.allowed_merchants, periodLedgers:cfg.period_ledgers,
-      maxPerTx:String(cfg.max_per_tx), rollingLimit:String(cfg.rolling_limit),
-      frozen:stored.frozen, storedSpent:String(stored.spent), spent:String(spent),
-      remaining:String(cfg.rolling_limit > spent ? cfg.rolling_limit - spent : 0n),
-    }
-    const consistent = typeof stored.frozen === 'boolean' && stored.frozen === live.frozen &&
-      stored.spent === total && live.spent === spent &&
-      Object.keys(active).length === Object.keys(live.buckets).length &&
-      Object.entries(active).every(([k,v]) => live.buckets[k] === v) &&
-      cfg.cfo === live.config.cfo && cfg.token === live.config.token &&
-      cfg.max_per_tx === live.config.max_per_tx && cfg.rolling_limit === live.config.rolling_limit &&
-      cfg.period_ledgers === live.config.period_ledgers &&
-      JSON.stringify(cfg.allowed_merchants) === JSON.stringify(live.config.allowed_merchants)
-    const expected = cfg.cfo === d.cfo && cfg.token === d.token && cfg.period_ledgers === 120 &&
-      cfg.max_per_tx === 5_000_000n && cfg.rolling_limit === 50_000_000n &&
-      cfg.allowed_merchants.length === 1 && cfg.allowed_merchants[0] === d.merchant && !stored.frozen
-    const reason = !consistent ? 'Storage and state() differ. Recheck the latest ledger.' :
-      !expected ? 'Live policy differs from the published baseline' : null
-    return {...base, state, liveUntil, ledger:sim.latestLedger, verified:reason === null, reason}
-  } catch {
-    return {...base, reason:'Missing, expired or invalid policy data'}
   }
-}
 
-export async function verifyProofs(url = TESTNET_RPC) {
-  // At most three requests in flight. Every check is fresh and a failed lookup
-  // stays visible rather than silently falling back to the manifest.
-  const [snapshot, sim] = await Promise.all([
-    readRpc(url, 'getLedgerEntries', {keys}).catch(() => null),
-    simulate(url, d, d.policy, 'state', ruleArgs(d)).catch(() => null),
+  // 4. Resolve 6 transactions in two batches of 3
+  const horizonState: HorizonRootState = {
+    checked: false,
+    ok: false,
+    conflict: false,
+    reason: null,
+    window: null,
+  }
+  const transactions: TxRow[] = []
+  const txBounds: TxWindowBound[] = []
+
+  for (let i = 0; i < PROOF_KEYS.length; i += 3) {
+    const batch = PROOF_KEYS.slice(i, i + 3)
+    const outcomes = await Promise.all(
+      batch.map((key) =>
+        resolveProof(key, ctx, {
+          d,
+          pins,
+          witnessRow: witnessCheck.rows.get(key) ?? null,
+          witnessOk: witnessCheck.ok,
+          rpcHealth,
+          horizonState,
+          mode,
+        })
+      )
+    )
+    for (const outcome of outcomes) {
+      transactions.push(outcome.row)
+      if (outcome.txBound) txBounds.push(outcome.txBound)
+      if (outcome.issue && !issues.includes(outcome.issue)) {
+        issues.push(outcome.issue)
+      }
+    }
+  }
+
+  // 5. Window & clock math
+  const ledgerAgg = readLedgerSet([
+    rpcHealth?.latestLedger,
+    snapshot?.latestLedger,
+    simState?.latestLedger,
+    simBalance?.latestLedger,
+    ...txBounds.map((b) => b.latestLedger),
   ])
-  const contractChecks = await Promise.all(contracts.map(c => checkContract(c, snapshot)))
-  const policy = checkPolicy(snapshot, sim)
-  const transactions = []
-  for (let i=0; i<proofKeys.length; i+=3) {
-    transactions.push(...await Promise.all(proofKeys.slice(i,i+3).map(key => checkTransaction(key, url))))
+  const L = ledgerAgg.max
+
+  const win = measureWindow(rpcHealth, txBounds, nowFn(), firstProof)
+  for (const wIssue of win.issues) {
+    if (!issues.includes(wIssue)) issues.push(wIssue)
   }
-  const verified = policy.verified && contractChecks.every(c => c.verified) && transactions.every(t => t.verified)
-  return {
-    schema:'orbitcap.proofs/v1', network:'testnet', checkedAt:new Date().toISOString(),
-    ledger:snapshot?.latestLedger ?? null, verified, contracts:contractChecks, policy, transactions,
+
+  // If rpcHealth existed but no close time was returned by getTransaction (e.g. RPC outage or partial),
+  // fall back to getLatestLedger for freshness if budget permits.
+  let freshness = win.freshness
+  let latestCloseSec = win.window && win.window.latestSec > 0 ? win.window.latestSec : null
+  if (rpcHealth && latestCloseSec === null && !deadlineHit) {
+    const latestInfo = await readRpc('getLatestLedger', {}, ctx).catch(() => null) as
+      | (Api.RawGetLatestLedgerResponse & { closeTime?: string | number })
+      | null
+    const closeSec = parseCanonicalInt(latestInfo?.closeTime)
+    if (closeSec !== null && closeSec > 0) {
+      latestCloseSec = closeSec
+      const nowSec = nowFn() / 1000
+      if (closeSec - nowSec > 15) {
+        freshness = 'stale'
+        if (!issues.includes('RPC_CLOCK_FUTURE')) issues.push('RPC_CLOCK_FUTURE')
+      } else if (nowSec - closeSec > 90) {
+        freshness = 'stale'
+        if (!issues.includes('RPC_CLOCK_STALE')) issues.push('RPC_CLOCK_STALE')
+      } else {
+        freshness = 'fresh'
+      }
+    } else if (win.window && win.window.oldest > 0 && win.window.latest > win.window.oldest && freshness === 'unknown') {
+      // No closeTime provided by mock or server: treat as fresh only if no clock issues were flagged
+      if (!issues.some((i) => i.startsWith('RPC_CLOCK') || i === 'RPC_HEALTH_UNAVAILABLE')) {
+        freshness = 'fresh'
+      }
+    }
   }
+
+  const clock: ClockEstimate | null =
+    L !== null
+      ? {
+          latestLedger: L,
+          closeTimeAtLSec: latestCloseSec,
+          secondsPerLedger: win.window?.secondsPerLedger ?? null,
+        }
+      : null
+
+  // 6. Check all 12 dependencies, 4 contracts, policy state & balance
+  const depReport = await checkDependencies(d, snapshot, simState, simBalance, {
+    latestLedger: L,
+    clock,
+    targetAt,
+  })
+  for (const depIssue of depReport.issues) {
+    if (!issues.includes(depIssue)) issues.push(depIssue)
+  }
+
+  // Determine shortest dependency TTL & coversTarget
+  let shortestKey: string | null = null
+  let minLeft: number | null = null
+  for (const dep of depReport.dependencies) {
+    if (dep.left !== null && (minLeft === null || dep.left < minLeft)) {
+      minLeft = dep.left
+      shortestKey = dep.id
+    }
+  }
+
+  let coversTarget: boolean | null = null
+  if (minLeft !== null && clock?.secondsPerLedger && clock.closeTimeAtLSec !== null) {
+    const targetSec = Date.parse(targetAt) / 1000
+    const needed = Math.ceil(Math.max(0, targetSec - clock.closeTimeAtLSec) / clock.secondsPerLedger)
+    coversTarget = minLeft >= needed
+  } else if (minLeft !== null && minLeft < 0) {
+    coversTarget = false
+  }
+
+  // sameRoot: true ONLY when both allowed & postFreeze have verified signatures and identical 64-hex rootHash
+  const allowedRow = transactions.find((t) => t.key === 'allowed')!
+  const postFreezeRow = transactions.find((t) => t.key === 'postFreeze')!
+  let sameRoot: boolean | null = null
+  if (
+    isHex64(allowedRow.rootHash) &&
+    isHex64(postFreezeRow.rootHash) &&
+    allowedRow.cfoSignature === true &&
+    allowedRow.agentSignature === true &&
+    postFreezeRow.cfoSignature === true &&
+    postFreezeRow.agentSignature === true
+  ) {
+    sameRoot = allowedRow.rootHash === postFreezeRow.rootHash && allowedRow.hash !== postFreezeRow.hash
+  }
+
+  // Compute validUntil = min(checkedAt + 60s, newestClose + 90s, earliest active edgeAt)
+  let validUntil: string | null = null
+  if (networkOK && L !== null) {
+    const candidates: number[] = [startMs + 60_000]
+    if (latestCloseSec !== null) {
+      candidates.push((latestCloseSec + 90) * 1000)
+    }
+    for (const dep of depReport.dependencies) {
+      if (dep.edgeAt) {
+        const ms = Date.parse(dep.edgeAt)
+        if (Number.isFinite(ms)) candidates.push(ms)
+      }
+    }
+    if (win.window?.edgeAt) {
+      const ms = Date.parse(win.window.edgeAt)
+      if (Number.isFinite(ms)) candidates.push(ms)
+    }
+    validUntil = new Date(Math.min(...candidates)).toISOString()
+  }
+
+  // Detect complete provider outage (both RPC and Horizon unreachable while witness is intact)
+  const allSavedDueToOutage =
+    !networkInfo &&
+    !rpcHealth &&
+    !horizonState.ok &&
+    witnessCheck.ok &&
+    transactions.every((t) => t.provider === 'saved')
+  if (allSavedDueToOutage && !issues.includes('PROVIDERS_UNAVAILABLE')) {
+    issues.push('PROVIDERS_UNAVAILABLE')
+  }
+
+  const stateOK =
+    depReport.policy.verified &&
+    depReport.accountBindingOk &&
+    depReport.contracts.every((c) => c.verified) &&
+    !issues.includes('LEDGER_DRIFT') &&
+    !issues.includes('RESTORE_REQUIRED')
+
+  const baseReport = {
+    schema: 'orbitcap.proofs/v2' as const,
+    network: 'testnet' as const,
+    buildCommit,
+    manifestId: pins.manifestId,
+    witnessSha256: witnessCheck.sha256 || pins.witnessSha256,
+    checkedAt,
+    validUntil,
+    ledger: L,
+    contracts: depReport.contracts,
+    policy: depReport.policy,
+    dependencies: depReport.dependencies,
+    transactions,
+    sameRoot,
+    health: {
+      rpc: win.window,
+      horizon: horizonState.checked && horizonState.ok ? horizonState.window : null,
+      networkOK,
+      stateOK,
+      oldestProofMargin: win.window?.margin ?? null,
+      shortestKey,
+      minLeft,
+      targetAt,
+      coversTarget,
+      freshness,
+      issues,
+    },
+  }
+
+  const verdict = classify(baseReport, nowFn())
+  return { ...baseReport, ...verdict }
 }

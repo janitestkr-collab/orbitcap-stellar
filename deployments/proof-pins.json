@@ -1,0 +1,45 @@
+{
+  "schema": "orbitcap.pins/v1",
+  "network": "testnet",
+  "manifestId": "testnet-6248300",
+  "witnessSha256": "f5458875a8ddcf49f67e31cecfec2e31881f87223bd9117615eb903720130510",
+  "headers": [
+    {
+      "key": "allowed",
+      "hash": "0b407d84509701311b2f47c8356695f3c54b27480ef07182d15b9e92ff44088a",
+      "ledger": 6248300,
+      "headerHash": "bc476ef2d75f94a56d896ff37e463da96a015a943239762beffadbf0e3d13136"
+    },
+    {
+      "key": "rogue",
+      "hash": "aadc05738c88028fe80ee24f1342b93679dc89cfae84ff3d975e99f061df52a7",
+      "ledger": 6248301,
+      "headerHash": "ff65da5538f9a8b5da902757432dba75e88af6f4329c9fd3c73abd3ed65db46b"
+    },
+    {
+      "key": "over",
+      "hash": "48816d0b3edefde135de4f92100886b54f0e8f67929a82c9223e9c7763d94b5e",
+      "ledger": 6248302,
+      "headerHash": "650330151ca40acdcb40373f0e58cca085a98b3ec06eab753db0374de1b92204"
+    },
+    {
+      "key": "freeze",
+      "hash": "6797e21094ac29243cc73457c6caf7e92b1200015697dccac9962420bfc12f73",
+      "ledger": 6248303,
+      "headerHash": "6157aeb8bd13bd27e8ab87464b8adcf524c84aa34498c1ba65d3bc7b04a7eb66"
+    },
+    {
+      "key": "postFreeze",
+      "hash": "568c07ebfba8fd9dbce2925c780fda068100917d95c0439679ebe6dfe255e32f",
+      "ledger": 6248305,
+      "headerHash": "bafe47f8ac55bfd60d5eba4f0d5339389564d55b84a8285a435aadbe1ba4d056"
+    },
+    {
+      "key": "unfreeze",
+      "hash": "4876a1f9f264037d73ebf2627c79194895aad15a9aa42a69db9c72e35ef8afc8",
+      "ledger": 6248306,
+      "headerHash": "ae50e7bd25acf5b2e89d663344de43842704340efbc15f430d29a9ce06eb4957"
+    }
+  ],
+  "allowedReceiptRef": "0b407d84509701311b2f47c8356695f3c54b27480ef07182d15b9e92ff44088a"
+}

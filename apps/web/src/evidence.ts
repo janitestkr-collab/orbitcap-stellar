@@ -1,41 +1,102 @@
+import deploymentManifest from '../../../deployments/testnet.json' with { type: 'json' };
+import proofPins from '../../../deployments/proof-pins.json' with { type: 'json' };
+import {
+  assertReport,
+  buildJudgeReceipt,
+  classify,
+  isReportStale,
+  type JudgeReceipt,
+  type Level,
+  type Report,
+  type TxRow,
+} from '../../../packages/testnet-rpc/report.ts';
 import { API_BASE, isRealContractId, isRealTxHash } from './api.ts';
+import type { ComparisonScenario } from './types.ts';
 
-type Check = { verified: boolean; reason: string | null };
-export interface ProofBundle {
-  schema: string;
-  network: string;
-  checkedAt: string;
-  ledger: number | null;
+export type ProofBundle = Report;
+export type { JudgeReceipt, Level, Report, TxRow };
+export { assertReport, buildJudgeReceipt, classify, isReportStale };
+
+export interface WirePayment {
   verified: boolean;
-  contracts: Array<Check & {
-    key: string; address: string; hash: string | null; codeHash: string | null;
-    expectedHash: string | null; executable: string | null;
-  }>;
-  policy: Check & {
-    state: null | {
-      frozen: boolean; maxPerTx: string; rollingLimit: string; remaining: string;
-      periodLedgers: number; merchants: string[];
-    };
-  };
-  transactions: Array<Check & {
-    key: string; hash: string; status: string; ledger: number | null;
-    code: number | null; expectedCode: number | null; expectedLedger: number;
-    envelopeHash: string | null; rpcHash?: string;
-  }>;
-}
-
-interface WirePayment extends Check {
+  reason: string | null;
   source: string;
+  manifestId?: string;
+  provider?: 'rpc' | 'horizon' | 'saved' | 'none';
+  result?: 'live' | 'anchored' | 'captured' | 'missing' | 'conflict' | 'na';
+  trace?: 'live' | 'anchored' | 'captured' | 'missing' | 'conflict' | 'na';
+  headerHash?: string | null;
   hash: string;
   ledger: number | null;
   invocation: null | {
-    account: string; recipient: string; amount: string; fn: string;
-    authEntry: { type: string; nonce: string; externalId: string; signatureExpirationLedger: number };
+    account: string;
+    recipient: string;
+    amount: string;
+    fn: string;
+    authEntry: {
+      type: string;
+      nonce: string;
+      externalId: string;
+      signatureExpirationLedger: number;
+    };
   };
   credentialType: string;
   receipt: { method: string; status: string; reference: string; timestamp: string };
   receiptHeader: string;
 }
+
+export interface InspectedWire {
+  header: string;
+  challengeId: string | null;
+  challengeExpires: string | null;
+  challengeExternalId: string | null;
+  amount: string;
+  recipient: string;
+  currency: string;
+  payment: WirePayment;
+  sourceLabel: string;
+}
+
+export interface ComparisonRowView {
+  key: 'allowed' | 'rogue' | 'over' | 'freeze' | 'postFreeze' | 'unfreeze';
+  label: string;
+  hash: string;
+  ledger: number;
+  status: 'SUCCESS' | 'FAILED' | 'UNAVAILABLE';
+  code: number | null;
+  rootHash: string | null;
+  originLabel: string;
+  cfoSignature: boolean | null;
+  agentSignature: boolean | null;
+  nonce: string | null;
+  expirationLedger: number | null;
+  feeStroops: string | null;
+}
+
+export interface ComparisonSummary {
+  scenario: ComparisonScenario;
+  sameRootVerified: boolean;
+  allowedRootHash: string | null;
+  postFreezeRootHash: string | null;
+  rogueRootHash: string | null;
+  originLabel: string;
+  rows: Record<'allowed' | 'rogue' | 'over' | 'freeze' | 'postFreeze' | 'unfreeze', ComparisonRowView>;
+}
+
+const EXPECTED_PINS = {
+  manifestId: proofPins.manifestId,
+  witnessSha256: proofPins.witnessSha256,
+  account: deploymentManifest.account,
+  policy: deploymentManifest.policy,
+  verifier: deploymentManifest.verifier,
+  token: deploymentManifest.token,
+  headers: proofPins.headers as ReadonlyArray<{
+    key: 'allowed' | 'rogue' | 'over' | 'freeze' | 'postFreeze' | 'unfreeze';
+    hash: string;
+    ledger: number;
+    headerHash: string;
+  }>,
+};
 
 async function readJson<T>(path: string, signal: AbortSignal): Promise<T> {
   const response = await fetch(API_BASE + path, { signal, cache: 'no-store' });
@@ -43,70 +104,159 @@ async function readJson<T>(path: string, signal: AbortSignal): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-// A green label needs the underlying evidence too. Preserve unverified rows
-// with an explicit reason so partial RPC results are still exportable.
-function hasEvidence(proof: ProofBundle) {
-  const valid = [proof.policy, ...proof.contracts, ...proof.transactions].every(check =>
-    check.verified === true ? check.reason === null : check.verified === false && Boolean(check.reason));
-  const state = proof.policy.state;
-  const validState = state && typeof state.frozen === 'boolean' && Number.isSafeInteger(state.periodLedgers) &&
-    [state.maxPerTx, state.rollingLimit, state.remaining].every(value => /^\d+$/.test(value));
-  return valid && (validState || (!proof.policy.verified && state === null)) &&
-    (!proof.verified || (Number.isSafeInteger(proof.ledger) && Number(proof.ledger) > 0)) &&
-    proof.contracts.every(c => isRealContractId(c.address) && (!c.verified || (c.key === 'token'
-      ? c.executable === 'contractExecutableStellarAsset' && c.codeHash === null
-      : c.executable === 'contractExecutableWasm' && isRealTxHash(c.codeHash) &&
-        c.codeHash === c.hash && c.hash === c.expectedHash))) &&
-    proof.transactions.every(t => !t.verified || (
-      t.envelopeHash === t.hash && t.rpcHash === t.hash && Number.isSafeInteger(t.ledger) &&
-      t.ledger === t.expectedLedger &&
-      t.code === t.expectedCode && t.status === (t.code === null ? 'SUCCESS' : 'FAILED')));
-}
-
-export async function verifyChain(signal: AbortSignal) {
-  const proof = await readJson<ProofBundle>('/api/verify-proofs', signal);
-  const contracts = ['account', 'policy', 'verifier', 'token'];
-  const transactions = ['allowed', 'rogue', 'over', 'freeze', 'postFreeze', 'unfreeze'];
-  if (proof.schema !== 'orbitcap.proofs/v1' || proof.network !== 'testnet' ||
-      proof.contracts.length !== contracts.length || proof.transactions.length !== transactions.length ||
-      !contracts.every(key => proof.contracts.some(c => c.key === key)) ||
-      !transactions.every(key => proof.transactions.some(t => t.key === key && isRealTxHash(t.hash))) ||
-      !hasEvidence(proof) ||
-      proof.verified !== [proof.policy, ...proof.contracts, ...proof.transactions].every(c => c.verified === true)) {
-    throw new Error('Incomplete Testnet evidence.');
-  }
-  return proof;
+export async function verifyChain(signal: AbortSignal, nowMs?: number): Promise<Report> {
+  const raw = await readJson<unknown>('/api/verify-proofs', signal);
+  return assertReport(raw, EXPECTED_PINS, nowMs);
 }
 
 function decodeHeader(encoded: string) {
   return JSON.parse(atob(encoded.replace(/-/g, '+').replace(/_/g, '/')));
 }
 
-export async function inspectPayment(signal: AbortSignal) {
+export function txOriginLabel(row: Pick<TxRow, 'provider' | 'result' | 'verified'> | null): string {
+  if (!row) return 'Unavailable';
+  if (row.verified && row.provider === 'rpc') return 'RPC now';
+  if (row.provider === 'horizon' && row.result === 'anchored') return 'Horizon + saved trace';
+  if (row.provider === 'saved' && row.result === 'captured') return 'Offline copy';
+  return 'Unavailable';
+}
+
+export async function inspectPayment(signal: AbortSignal): Promise<InspectedWire> {
   const [quote, payment] = await Promise.all([
     fetch(API_BASE + '/api/mpp/oracle-quote', { signal, cache: 'no-store' }),
     readJson<WirePayment>('/api/mpp/wire', signal),
   ]);
   const header = quote.headers.get('WWW-Authenticate');
   const request = header?.match(/\brequest="([\w-]+)"/)?.[1];
-  if (quote.status !== 402 || !header?.startsWith('Payment ') ||
-      !header.includes('method="stellar"') || !header.includes('intent="charge"') || !request)
+  const challengeId = header?.match(/\bid="([^"]+)"/)?.[1] ?? null;
+  const challengeExpires = header?.match(/\bexpires="([^"]+)"/)?.[1] ?? null;
+  if (
+    quote.status !== 402 ||
+    !header?.startsWith('Payment ') ||
+    !header.includes('method="stellar"') ||
+    !header.includes('intent="charge"') ||
+    !request
+  ) {
     throw new Error('Missing Stellar charge challenge.');
+  }
   const terms = decodeHeader(request);
   const receipt = decodeHeader(payment.receiptHeader);
   const invocation = payment.invocation;
-  if (terms.methodDetails?.network !== 'stellar:testnet' ||
-      !terms.methodDetails?.credentialTypes?.includes('signedHash') || !/^[1-9]\d*$/.test(terms.amount) ||
-      !isRealContractId(terms.currency) || !/^[GC][A-Z2-7]{55}$/.test(terms.recipient) ||
-      payment.source !== 'recorded-payment' || payment.credentialType !== 'signedHash' ||
-      !isRealTxHash(payment.hash) || receipt.reference !== payment.hash ||
-      payment.receipt.reference !== payment.hash || receipt.status !== 'success' ||
-      receipt.method !== 'stellar' || receipt.timestamp !== payment.receipt.timestamp ||
-      payment.receipt.method !== receipt.method || payment.receipt.status !== receipt.status ||
-      (payment.verified && (!invocation?.authEntry || invocation.fn !== 'transfer' ||
-        invocation.authEntry.type !== 'sorobanCredentialsAddressV2' || !payment.ledger ||
-        invocation.authEntry.signatureExpirationLedger < payment.ledger))) {
+
+  // Guard against any leaked secret/credential material in response
+  const rawSerialized = JSON.stringify(payment);
+  if (/sourceSignature|secretKey|envelopeXdr/i.test(rawSerialized)) {
     throw new Error('Inconsistent MPP payment evidence.');
   }
-  return { header, amount: String(terms.amount), recipient: String(terms.recipient), payment };
+
+  const archivedAnchored = !payment.verified && payment.provider === 'horizon' && payment.result === 'anchored';
+
+  if (
+    terms.methodDetails?.network !== 'stellar:testnet' ||
+    !terms.methodDetails?.credentialTypes?.includes('signedHash') ||
+    terms.amount !== '1000000' ||
+    terms.currency !== deploymentManifest.token ||
+    terms.recipient !== deploymentManifest.merchant ||
+    !isRealContractId(terms.currency) ||
+    !/^[GC][A-Z2-7]{55}$/.test(terms.recipient) ||
+    payment.source !== 'recorded-payment' ||
+    payment.credentialType !== 'signedHash' ||
+    !isRealTxHash(payment.hash) ||
+    payment.hash !== deploymentManifest.proofs.allowed.hash ||
+    receipt.reference !== payment.hash ||
+    payment.receipt.reference !== payment.hash ||
+    receipt.status !== 'success' ||
+    receipt.method !== 'stellar' ||
+    receipt.timestamp !== payment.receipt.timestamp ||
+    payment.receipt.method !== receipt.method ||
+    payment.receipt.status !== receipt.status ||
+    ((payment.verified || archivedAnchored) &&
+      (!invocation?.authEntry ||
+        invocation.fn !== 'transfer' ||
+        invocation.account !== deploymentManifest.account ||
+        invocation.recipient !== deploymentManifest.merchant ||
+        invocation.amount !== '1000000' ||
+        invocation.authEntry.type !== 'sorobanCredentialsAddressV2' ||
+        !payment.ledger ||
+        invocation.authEntry.signatureExpirationLedger < payment.ledger))
+  ) {
+    throw new Error('Inconsistent MPP payment evidence.');
+  }
+
+  const sourceLabel = payment.verified
+    ? 'Recorded payment · RPC now'
+    : archivedAnchored
+      ? 'Historical payment · Horizon + saved trace'
+      : 'Recorded payment · unconfirmed';
+
+  return {
+    header,
+    challengeId,
+    challengeExpires,
+    challengeExternalId: typeof terms.externalId === 'string' ? terms.externalId : null,
+    amount: String(terms.amount),
+    recipient: String(terms.recipient),
+    currency: String(terms.currency),
+    payment,
+    sourceLabel,
+  };
+}
+
+const LABELS: Record<'allowed' | 'rogue' | 'over' | 'freeze' | 'postFreeze' | 'unfreeze', string> = {
+  allowed: 'Before freeze · Allowed',
+  rogue: 'Different recipient · #4102',
+  over: 'Over per-tx cap · #4103',
+  freeze: 'CFO 1-tx freeze',
+  postFreeze: 'After freeze · #4101',
+  unfreeze: 'CFO unfreeze',
+};
+
+export function comparisonFrom(
+  report: Report | null,
+  scenario: ComparisonScenario
+): ComparisonSummary {
+  const keys = ['allowed', 'rogue', 'over', 'freeze', 'postFreeze', 'unfreeze'] as const;
+  const rows = {} as ComparisonSummary['rows'];
+
+  for (const key of keys) {
+    const tx = report?.transactions.find((t) => t.key === key) ?? null;
+    const manifestRow = deploymentManifest.proofs[key];
+    rows[key] = {
+      key,
+      label: LABELS[key],
+      hash: tx?.hash ?? manifestRow.hash,
+      ledger: tx?.ledger ?? manifestRow.ledger,
+      status: tx?.status ?? (manifestRow.status === 'BLOCKED' ? 'FAILED' : 'SUCCESS'),
+      code: tx?.code ?? ('code' in manifestRow ? manifestRow.code : null),
+      rootHash: tx?.rootHash ?? null,
+      originLabel: tx ? txOriginLabel(tx) : 'Unchecked manifest record',
+      cfoSignature: tx?.cfoSignature ?? null,
+      agentSignature: tx?.agentSignature ?? null,
+      nonce: tx?.invocation?.authEntry?.nonce ?? null,
+      expirationLedger: tx?.invocation?.authEntry?.signatureExpirationLedger ?? null,
+      feeStroops: tx?.feeStroops ?? null,
+    };
+  }
+
+  const allowedTx = report?.transactions.find((t) => t.key === 'allowed') ?? null;
+  const postFreezeTx = report?.transactions.find((t) => t.key === 'postFreeze') ?? null;
+  const sameRootVerified = Boolean(
+    report &&
+      report.sameRoot === true &&
+      allowedTx?.rootHash &&
+      postFreezeTx?.rootHash &&
+      allowedTx.rootHash === postFreezeTx.rootHash &&
+      allowedTx.agentSignature === true &&
+      postFreezeTx.agentSignature === true
+  );
+
+  return {
+    scenario,
+    sameRootVerified,
+    allowedRootHash: rows.allowed.rootHash,
+    postFreezeRootHash: rows.postFreeze.rootHash,
+    rogueRootHash: rows.rogue.rootHash,
+    originLabel: allowedTx ? txOriginLabel(allowedTx) : 'Unchecked manifest record',
+    rows,
+  };
 }

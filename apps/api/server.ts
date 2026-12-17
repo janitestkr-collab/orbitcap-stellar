@@ -8,7 +8,8 @@ import {merchant} from '../../packages/mpp-adapter/merchant.ts'
 import {OrbitCapMppAdapter,errorCode,errors} from '../../packages/mpp-adapter/adapter.ts'
 import {encodeConfig,invoke,link,rpcUrl,ruleArgs,server,state,type Deployment} from '../../packages/mpp-adapter/network.ts'
 import {stroops} from '../../packages/testnet-rpc/client.ts'
-import {publicApi} from '../../packages/testnet-rpc/public.ts'
+import {buildHealthPayload,publicApi} from '../../packages/testnet-rpc/public.ts'
+import {resolveBuildCommit} from '../../packages/testnet-rpc/report.ts'
 export {stroops}
 
 export const json=(v:unknown)=>JSON.stringify(v,(_,x)=>typeof x==='bigint'?String(x):x,2)
@@ -107,7 +108,7 @@ export async function start(port=8787,opts:StartOptions={}) {
         return res.writeHead(204).end()
       }
       if((!signingEnabled && pathname.startsWith('/api/')) || route==='POST /api/preview' ||
-         route==='GET /api/verify-proofs' || route==='GET /api/mpp/wire'){
+         route==='GET /api/verify-proofs' || route==='GET /api/judge-receipt' || route==='GET /api/mpp/wire'){
         const headers=new Headers()
         if(req.headers['content-type']) headers.set('Content-Type',req.headers['content-type'])
         if(req.headers.authorization) headers.set('Authorization','present')
@@ -116,11 +117,15 @@ export async function start(port=8787,opts:StartOptions={}) {
           init.body=Readable.toWeb(req) as ReadableStream<Uint8Array>
           init.duplex='half'
         }
-        const out=await publicApi(new Request('http://127.0.0.1'+pathname,init),d,rpcUrl)
+        const buildCommit=resolveBuildCommit(process.env.ORBITCAP_BUILD_COMMIT??null)
+        const out=await publicApi(new Request('http://127.0.0.1'+pathname,init),d,{rpcUrl,buildCommit})
         res.writeHead(out.status,Object.fromEntries(out.headers))
         return res.end(await out.text())
       }
-      if(route==='GET /api/health') return reply({ok:true,mode,signingEnabled,network:'testnet',account:d.account,policy:d.policy})
+      if(route==='GET /api/health') {
+        const buildCommit=resolveBuildCommit(process.env.ORBITCAP_BUILD_COMMIT??null)
+        return reply(buildHealthPayload(d,{mode,signingEnabled,buildCommit}))
+      }
       if(route==='GET /api/state') return reply({...await state(d),mode,signingEnabled,enforcePreview:true})
       if(route==='GET /api/events') return reply({events:await events(d),attempts:history,proofs:d.proofs})
       if(route==='GET /api/mpp/oracle-quote'&&oracle){

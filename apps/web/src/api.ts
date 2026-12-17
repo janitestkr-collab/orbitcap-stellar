@@ -1,3 +1,5 @@
+import deploymentManifest from '../../../deployments/testnet.json' with { type: 'json' };
+import proofPins from '../../../deployments/proof-pins.json' with { type: 'json' };
 import type {
   ActionResult,
   AuditEvent,
@@ -26,10 +28,11 @@ export const RPC_UNAVAILABLE_NOTICE =
 const STELLAR_EXPERT_TX_BASE = 'https://stellar.expert/explorer/testnet/tx/';
 const STELLAR_EXPERT_CONTRACT_BASE = 'https://stellar.expert/explorer/testnet/contract/';
 
-export const TESTNET_ACCOUNT = 'CA6L7PE4C2CFD2P77MKSGUQPHQQFRJ3ATABTM34L6JHRMUPLOERS4EYG';
-export const TESTNET_POLICY = 'CDQ2NHBZ64T6RNNTQHAKUMNMJR2XMUFM2QX7C6TVG4S44344BPFHE5G5';
-export const TESTNET_MERCHANT = 'GCIZYDW4BZZ64OIVXWBQTY6SNAZUGMYKGD2WJ2KPR3MXIOEAO2FZAR5H';
-export const ROGUE_DESTINATION = 'GBXH7BHOLMS3FBJULMVPBOD2BUCETVDS7R4L3OJ2UQEPHBY46LXN2O4H';
+export const TESTNET_ACCOUNT = deploymentManifest.account;
+export const TESTNET_POLICY = deploymentManifest.policy;
+export const TESTNET_MERCHANT = deploymentManifest.merchant;
+export const ROGUE_DESTINATION = deploymentManifest.rogue;
+export const TESTNET_MANIFEST_ID = proofPins.manifestId;
 export const DEFAULT_CHARGE_XLM = 0.1;
 export const DEFAULT_CHARGE_STROOPS = '1000000';
 export const MAX_STROOPS = 999_999_999_999_999_999n;
@@ -58,75 +61,32 @@ export const DEFAULT_POLICY: PolicyConfig = {
   ],
 };
 
-// Public verified Testnet proof records (mirrors deployments/testnet.json).
-export const VERIFIED_TESTNET_PROOFS: VerifiedProof[] = [
-  {
-    key: 'allowed',
-    label: 'Allowed MPP',
-    ledger: 6248300,
-    status: 'SUCCESS',
-    code: null,
-    errorName: null,
-    hash: '0b407d84509701311b2f47c8356695f3c54b27480ef07182d15b9e92ff44088a',
-    url: `${STELLAR_EXPERT_TX_BASE}0b407d84509701311b2f47c8356695f3c54b27480ef07182d15b9e92ff44088a`,
-    deltaStroops: '-1000000',
-  },
-  {
-    key: 'rogue',
-    label: 'Rogue #4102',
-    ledger: 6248301,
-    status: 'BLOCKED',
-    code: '#4102',
-    errorName: 'MerchantNotAllowed',
-    hash: 'aadc05738c88028fe80ee24f1342b93679dc89cfae84ff3d975e99f061df52a7',
-    url: `${STELLAR_EXPERT_TX_BASE}aadc05738c88028fe80ee24f1342b93679dc89cfae84ff3d975e99f061df52a7`,
-    deltaStroops: '0',
-  },
-  {
-    key: 'over',
-    label: 'Over Cap #4103',
-    ledger: 6248302,
-    status: 'BLOCKED',
-    code: '#4103',
-    errorName: 'PerTxLimitExceeded',
-    hash: '48816d0b3edefde135de4f92100886b54f0e8f67929a82c9223e9c7763d94b5e',
-    url: `${STELLAR_EXPERT_TX_BASE}48816d0b3edefde135de4f92100886b54f0e8f67929a82c9223e9c7763d94b5e`,
-    deltaStroops: '0',
-  },
-  {
-    key: 'freeze',
-    label: 'Kill Switch Freeze',
-    ledger: 6248303,
-    status: 'SUCCESS',
-    code: null,
-    errorName: null,
-    hash: '6797e21094ac29243cc73457c6caf7e92b1200015697dccac9962420bfc12f73',
-    url: `${STELLAR_EXPERT_TX_BASE}6797e21094ac29243cc73457c6caf7e92b1200015697dccac9962420bfc12f73`,
-    deltaStroops: null,
-  },
-  {
-    key: 'postFreeze',
-    label: 'Post-Freeze #4101',
-    ledger: 6248305,
-    status: 'BLOCKED',
-    code: '#4101',
-    errorName: 'AgentFrozen',
-    hash: '568c07ebfba8fd9dbce2925c780fda068100917d95c0439679ebe6dfe255e32f',
-    url: `${STELLAR_EXPERT_TX_BASE}568c07ebfba8fd9dbce2925c780fda068100917d95c0439679ebe6dfe255e32f`,
-    deltaStroops: '0',
-  },
-  {
-    key: 'unfreeze',
-    label: 'Unfreeze Restore',
-    ledger: 6248306,
-    status: 'SUCCESS',
-    code: null,
-    errorName: null,
-    hash: '4876a1f9f264037d73ebf2627c79194895aad15a9aa42a69db9c72e35ef8afc8',
-    url: `${STELLAR_EXPERT_TX_BASE}4876a1f9f264037d73ebf2627c79194895aad15a9aa42a69db9c72e35ef8afc8`,
-    deltaStroops: null,
-  },
+// Single source of truth: derived directly from deployments/testnet.json (unchecked until verified).
+const PROOF_LABELS: Array<{ key: VerifiedProof['key']; label: string }> = [
+  { key: 'allowed', label: 'Allowed MPP' },
+  { key: 'rogue', label: 'Rogue #4102' },
+  { key: 'over', label: 'Over Cap #4103' },
+  { key: 'freeze', label: 'Kill Switch Freeze' },
+  { key: 'postFreeze', label: 'Post-Freeze #4101' },
+  { key: 'unfreeze', label: 'Unfreeze Restore' },
 ];
+
+export const VERIFIED_TESTNET_PROOFS: VerifiedProof[] = PROOF_LABELS.map(({ key, label }) => {
+  const item = deploymentManifest.proofs[key] as Record<string, unknown>;
+  const code = typeof item.code === 'number' && ERROR_NAMES[item.code] ? (`#${item.code}` as ErrorCode) : null;
+  return {
+    key,
+    label,
+    ledger: Number(item.ledger),
+    status: String(item.status).toUpperCase() === 'BLOCKED' ? 'BLOCKED' : 'SUCCESS',
+    code,
+    errorName: typeof item.error === 'string' ? item.error : code ? ERROR_NAMES[Number(code.slice(1))] : null,
+    hash: String(item.hash),
+    url: typeof item.url === 'string' ? item.url : `${STELLAR_EXPERT_TX_BASE}${String(item.hash)}`,
+    deltaStroops: item.delta !== undefined ? String(item.delta) : null,
+    origin: 'recorded_unchecked',
+  };
+});
 
 // --- Exact 7-decimal stroop (1e7) <-> XLM math ---
 
@@ -310,6 +270,8 @@ export function provenanceLabel(provenance: EventProvenance): string {
   switch (provenance) {
     case 'on_chain_tx':
       return 'On-Chain Tx';
+    case 'recorded_unchecked':
+      return 'Recorded (Unchecked)';
     case 'live_rpc_preview':
       return 'Live RPC Preview';
     case 'local_policy_check':
@@ -359,16 +321,8 @@ function merchantLabelForAddress(address: string, knownMerchant: string, idx = 0
 function normalizeProofMap(rawProofs: unknown): VerifiedProof[] {
   if (!rawProofs || typeof rawProofs !== 'object') return VERIFIED_TESTNET_PROOFS;
   const obj = rawProofs as Record<string, Record<string, unknown>>;
-  const order: Array<{ key: VerifiedProof['key']; label: string }> = [
-    { key: 'allowed', label: 'Allowed MPP' },
-    { key: 'rogue', label: 'Rogue #4102' },
-    { key: 'over', label: 'Over Cap #4103' },
-    { key: 'freeze', label: 'Kill Switch Freeze' },
-    { key: 'postFreeze', label: 'Post-Freeze #4101' },
-    { key: 'unfreeze', label: 'Unfreeze Restore' },
-  ];
   const out: VerifiedProof[] = [];
-  for (const { key, label } of order) {
+  for (const { key, label } of PROOF_LABELS) {
     const item = obj[key];
     if (!item || !isRealTxHash(item.hash as string)) continue;
     const code = toErrorCode(item.code);
@@ -390,6 +344,7 @@ function normalizeProofMap(rawProofs: unknown): VerifiedProof[] {
           ? item.url
           : `${STELLAR_EXPERT_TX_BASE}${String(item.hash)}`,
       deltaStroops: item.delta !== undefined ? String(item.delta) : null,
+      origin: 'recorded_unchecked',
     });
   }
   return out.length > 0 ? out : VERIFIED_TESTNET_PROOFS;
@@ -718,31 +673,35 @@ function mergeEvents(
 
 function createInitialOfflineState(): OrbitCapState {
   const mode: ConnectionMode = 'preview';
-  const proofEvents = VERIFIED_TESTNET_PROOFS.map((p) =>
-    proofToAuditEvent(p, TESTNET_MERCHANT, ROGUE_DESTINATION, DEFAULT_POLICY.maxPerTxXlm, mode)
-  );
+  const proofEvents = VERIFIED_TESTNET_PROOFS.map((p) => {
+    const ev = proofToAuditEvent(p, TESTNET_MERCHANT, ROGUE_DESTINATION, DEFAULT_POLICY.maxPerTxXlm, mode);
+    return { ...ev, provenance: 'recorded_unchecked' as const };
+  });
   const events = mergeEvents([], [], proofEvents);
   const lastAllowed = events.find((e) => e.verdict === 'settled') ?? null;
   const lastAttack = events.find((e) => e.verdict === 'blocked' && e.errorCode === '#4102') ?? null;
 
+  // Offline fallback MUST NOT invent live balance, ledger, or freeze status.
   return {
     mode,
     signingEnabled: false,
+    stateKnown: false,
+    manifestId: TESTNET_MANIFEST_ID,
     frozen: false,
     freezeTxHash: null,
     outflowSinceFreezeXlm: 0,
-    vaultBalanceXlm: 249.8,
-    vaultBalanceStroops: '2498000000',
+    vaultBalanceXlm: 0,
+    vaultBalanceStroops: '',
     rollingSpentXlm: 0,
-    rollingSpentStroops: '0',
-    remainingXlm: DEFAULT_POLICY.rollingCapXlm,
-    remainingStroops: DEFAULT_POLICY.rollingCapStroops ?? '50000000',
+    rollingSpentStroops: '',
+    remainingXlm: 0,
+    remainingStroops: '',
     rogueAddress: ROGUE_DESTINATION,
     policy: structuredClone(DEFAULT_POLICY),
     network: {
       network: 'Stellar Testnet',
       rpcUrl: 'https://soroban-testnet.stellar.org',
-      ledgerSequence: 6248306,
+      ledgerSequence: 0,
       protocolVersion: 30,
       smartAccountId: TESTNET_ACCOUNT,
       policyContractId: TESTNET_POLICY,
@@ -752,7 +711,7 @@ function createInitialOfflineState(): OrbitCapState {
     events,
     lastAllowedEvent: lastAllowed,
     lastAttackEvent: lastAttack,
-    runtimeNotice: null,
+    runtimeNotice: 'Live Testnet API unavailable — current balance, freeze state, and ledger are unknown.',
   };
 }
 
@@ -879,6 +838,8 @@ function normalizeLiveState(
     mode,
     signingEnabled,
     enforcePreview: rawState.enforcePreview === true,
+    stateKnown: true,
+    manifestId: typeof rawState.manifestId === 'string' ? rawState.manifestId : TESTNET_MANIFEST_ID,
     frozen,
     freezeTxHash: frozen ? (latestFreezeEvt?.txHash ?? null) : null,
     outflowSinceFreezeXlm: 0,
@@ -927,9 +888,15 @@ class ApiHttpError extends Error {
   }
 }
 
-async function fetchJson<T>(path: string, init?: RequestInit, timeoutMs = 12000): Promise<T> {
+async function fetchJson<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = 12000,
+  externalSignal?: AbortSignal
+): Promise<T> {
   const controller = new AbortController();
   const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  const signal = externalSignal ? AbortSignal.any([externalSignal, controller.signal]) : controller.signal;
   try {
     const response = await fetch(`${API_BASE}${path}`, {
       ...init,
@@ -937,7 +904,7 @@ async function fetchJson<T>(path: string, init?: RequestInit, timeoutMs = 12000)
         ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
         ...(init?.headers || {}),
       },
-      signal: controller.signal,
+      signal,
     });
     const contentType = response.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
@@ -1147,7 +1114,8 @@ export async function runRuleProbe(current: OrbitCapState, preset: ProbePreset):
 async function executeLivePreviewRpc(
   currentState: OrbitCapState,
   payload: ChargePayload,
-  isAttackContext: boolean
+  isAttackContext: boolean,
+  signal?: AbortSignal
 ): Promise<ActionResult> {
   const started = performance.now();
   const method: CallMethod = payload.method || 'transfer';
@@ -1177,14 +1145,19 @@ async function executeLivePreviewRpc(
   const amountXlm = stroopsToXlm(amountStroops);
 
   try {
-    const raw = await fetchJson<Record<string, unknown>>('/api/preview', {
-      method: 'POST',
-      body: JSON.stringify({
-        method,
-        merchant: payload.destination.trim(),
-        amount: amountStroops.toString(),
-      }),
-    });
+    const raw = await fetchJson<Record<string, unknown>>(
+      '/api/preview',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          method,
+          merchant: payload.destination.trim(),
+          amount: amountStroops.toString(),
+        }),
+      },
+      12000,
+      signal
+    );
 
     const latencyMs = Math.max(40, Math.round(performance.now() - started));
     const next = structuredClone(currentState);
@@ -1365,10 +1338,11 @@ export async function runAttackSimulation(
 export async function runCustomProbe(
   currentState: OrbitCapState,
   payload: ChargePayload,
-  asAttack: boolean
+  asAttack: boolean,
+  signal?: AbortSignal
 ): Promise<ActionResult> {
   if (currentState.mode === 'signed' || currentState.mode === 'edge-rpc') {
-    return executeLivePreviewRpc(currentState, payload, asAttack);
+    return executeLivePreviewRpc(currentState, payload, asAttack, signal);
   }
   return evaluateLocalPolicyCheck(
     currentState,

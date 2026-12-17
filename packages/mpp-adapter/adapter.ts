@@ -52,7 +52,7 @@ export class OrbitCapMppAdapter {
     if(rpc.Api.isSimulationSuccess(checked)) this.#resources=checked.transactionData.build()
     return {ready,recorded,checked,nonce:creds.nonce}
   }
-  async execute(url:string,scenario:Scenario) {
+  async execute(url:string,scenario:Scenario,opts:{expectFailureCode?:number}={}) {
     const d=this.d
     const [response,current]=await Promise.all([fetch(url),state(d)])
     if(response.status!==402) throw Error('Missing MPP challenge')
@@ -95,7 +95,7 @@ export class OrbitCapMppAdapter {
       if(delta!==0n) throw Error('Treasury changed while checking refusal')
       return {scenario,code,error:errors[code],status:'BLOCKED',delta,ledger:failure?.ledger??checked.latestLedger,hash:failure?.hash,url:failure?.url,mode:failure?'failed-transaction':'enforce-simulation'}
     }
-    if(scenario!=='allowed') throw Error('Policy would allow this scenario. Stopped before submission.')
+    if(scenario!=='allowed' || opts.expectFailureCode!==undefined) throw Error('Policy would allow this scenario. Stopped before submission.')
     const proof=await submit(rpc.assembleTransaction(ready,checked).build(),this.#cfo)
     const signature=this.#agent.sign(Buffer.from(challenge.id+':'+proof.hash))
     const authorization=Credential.serialize(Credential.from({challenge,source:payer(d.account),

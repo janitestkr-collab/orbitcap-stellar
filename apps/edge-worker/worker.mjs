@@ -2,7 +2,7 @@
 // uses the same read-only RPC implementation as the local judge console.
 import DEPLOYMENT from '../../deployments/testnet.json' with {type:'json'};
 import {publicApi} from '../../packages/testnet-rpc/public.ts';
-import {TESTNET_RPC} from '../../packages/testnet-rpc/client.ts';
+import {TESTNET_HORIZON, TESTNET_RPC} from '../../packages/testnet-rpc/client.ts';
 
 const SECURITY_HEADERS = {
   'Content-Security-Policy':
@@ -28,6 +28,8 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const rpcUrl = env?.SOROBAN_RPC_URL || TESTNET_RPC;
+    const horizonUrl = env?.HORIZON_URL || TESTNET_HORIZON;
+    const buildCommit = env?.BUILD_COMMIT || null;
 
     if (request.method === 'OPTIONS' && url.pathname.startsWith('/api/')) {
       return new Response(null, {
@@ -41,7 +43,7 @@ export default {
     }
 
     if (url.pathname.startsWith('/api/')) {
-      return withSecurityHeaders(await publicApi(request, DEPLOYMENT, rpcUrl));
+      return withSecurityHeaders(await publicApi(request, DEPLOYMENT, {rpcUrl, horizonUrl, buildCommit}));
     }
 
     if (env?.ASSETS) {

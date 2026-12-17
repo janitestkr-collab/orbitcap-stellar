@@ -41,6 +41,7 @@ export function App() {
   const [baselineMode, setBaselineMode] = useState(false);
   const [policyHistory, setPolicyHistory] = useState<PolicyConfig[]>([]);
   const [pulseSeq, setPulseSeq] = useState({ allowed: 1, attack: 1, freeze: 0 });
+  const [compareFocusSeq, setCompareFocusSeq] = useState(0);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
@@ -297,10 +298,13 @@ export function App() {
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={handleRunAttack}
-                disabled={busyAction !== null}
+                onClick={() => {
+                  setActiveTab('arena');
+                  setBaselineMode(false);
+                  setCompareFocusSeq((n) => n + 1);
+                }}
               >
-                {busyAction === 'attack' ? 'Attacking…' : 'Run Live Attack'}
+                Compare the same payment
               </button>
             )}
           </div>
@@ -309,26 +313,27 @@ export function App() {
 
       <main className="main-container">
         <section className="hero-strip" aria-label="Treasury status summary">
-          <h1 className="hero-headline">Bound AI agent spend on Stellar.</h1>
+          <h1 className="hero-headline">A valid signature. A blocked payment.</h1>
 
           <div className="kpi-cluster">
             <div className="kpi-item kpi-budget">
               <span className="kpi-label">Rolling budget</span>
               <span className="kpi-value tabular-val">
-                {formatXlm(state.rollingSpentXlm).replace(' XLM', '')} /{' '}
-                {formatXlm(state.policy.rollingCapXlm)}
+                {state.stateKnown === false
+                  ? 'Unknown (offline)'
+                  : `${formatXlm(state.rollingSpentXlm).replace(' XLM', '')} / ${formatXlm(state.policy.rollingCapXlm)}`}
               </span>
               <div
                 className="budget-meter-track"
                 role="progressbar"
                 aria-label="Rolling spend budget usage"
-                aria-valuenow={Math.round(ratio * 100)}
+                aria-valuenow={state.stateKnown === false ? 0 : Math.round(ratio * 100)}
                 aria-valuemin={0}
                 aria-valuemax={100}
               >
                 <div
                   className={`budget-meter-fill ${budgetRiskClass}`}
-                  style={{ transform: `scaleX(${clampedRatio})` }}
+                  style={{ transform: `scaleX(${state.stateKnown === false ? 0 : clampedRatio})` }}
                 />
               </div>
             </div>
@@ -336,7 +341,7 @@ export function App() {
             <div className="kpi-item">
               <span className="kpi-label">Per-tx cap</span>
               <span className="kpi-value tabular-val">
-                {formatXlm(state.policy.maxPerTxXlm)}
+                {state.stateKnown === false ? 'Unknown' : formatXlm(state.policy.maxPerTxXlm)}
               </span>
             </div>
 
@@ -346,8 +351,14 @@ export function App() {
                 className={`kpi-status ${state.frozen ? 'is-frozen' : 'is-active'}`}
                 role="status"
               >
-                {state.frozen ? <LockIcon /> : <CheckCircleIcon />}
-                <span>{state.frozen ? 'Frozen' : 'Active'}</span>
+                {state.stateKnown === false ? (
+                  <span>Unknown</span>
+                ) : (
+                  <>
+                    {state.frozen ? <LockIcon /> : <CheckCircleIcon />}
+                    <span>{state.frozen ? 'Frozen' : 'Active'}</span>
+                  </>
+                )}
               </span>
             </div>
           </div>
@@ -380,6 +391,7 @@ export function App() {
               onUndoPolicy={handleUndoPolicy}
               canUndoPolicy={policyHistory.length > 0}
               onOpenPolicyTab={() => setActiveTab('policy')}
+              compareFocusTrigger={compareFocusSeq}
             />
           )}
         </div>

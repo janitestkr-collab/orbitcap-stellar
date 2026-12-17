@@ -6,6 +6,7 @@ export type ErrorCode = '#4101' | '#4102' | '#4103' | '#4104' | '#4105';
 
 export type EventProvenance =
   | 'on_chain_tx'
+  | 'recorded_unchecked'
   | 'live_rpc_preview'
   | 'local_policy_check'
   | 'rpc_unavailable';
@@ -22,6 +23,7 @@ export type EventVerdict =
 
 export type CallMethod = 'transfer' | 'approve' | 'transfer_from' | 'burn';
 export type ProbePreset = 'frozen' | 'rogue' | 'over' | 'rolling' | Exclude<CallMethod, 'transfer'>;
+export type ComparisonScenario = 'same-payment' | 'change-recipient' | 'add-one-stroop' | 'ask-approval';
 
 export interface MerchantEntry {
   id: string;
@@ -55,6 +57,7 @@ export interface VerifiedProof {
   hash: string;
   url: string;
   deltaStroops: string | null;
+  origin?: 'recorded_unchecked' | 'rpc' | 'horizon' | 'saved';
 }
 
 export interface AuditEvent {
@@ -93,6 +96,8 @@ export interface OrbitCapState {
   mode: ConnectionMode;
   signingEnabled: boolean;
   enforcePreview?: boolean;
+  stateKnown?: boolean;
+  manifestId?: string;
   frozen: boolean;
   freezeTxHash: string | null;
   outflowSinceFreezeXlm: number;

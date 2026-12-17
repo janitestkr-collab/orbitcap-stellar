@@ -1,6 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { AuditEvent, OrbitCapState, PolicyActionOutcome, PolicyConfig, ProbePreset } from '../types';
+import { verifyChain, type Report } from '../evidence';
 import { EvidenceTools } from './EvidenceTools';
+import { PaymentComparison } from './PaymentComparison';
 import {
   DEFAULT_CHARGE_XLM,
   DEFAULT_POLICY,
@@ -42,6 +44,7 @@ interface FirewallArenaProps {
   onUndoPolicy: () => Promise<PolicyActionOutcome>;
   canUndoPolicy: boolean;
   onOpenPolicyTab: () => void;
+  compareFocusTrigger?: number;
 }
 
 function renderTxProof(event: AuditEvent | null) {
@@ -106,8 +109,28 @@ export function FirewallArena({
   onUndoPolicy,
   canUndoPolicy,
   onOpenPolicyTab,
+  compareFocusTrigger = 0,
 }: FirewallArenaProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [proofReport, setProofReport] = useState<Report | null>(null);
+  const [verifyingProofs, setVerifyingProofs] = useState(false);
+  const [openProofModalSeq, setOpenProofModalSeq] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setVerifyingProofs(true);
+    verifyChain(controller.signal)
+      .then((rep) => {
+        if (!controller.signal.aborted) setProofReport(rep);
+      })
+      .catch(() => {
+        // Keep unchecked state silently when offline or unavailable.
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setVerifyingProofs(false);
+      });
+    return () => controller.abort();
+  }, []);
   const [maxPerTxInput, setMaxPerTxInput] = useState(
     formatXlmInputExact(state.policy.maxPerTxXlm, state.policy.maxPerTxStroops)
   );
@@ -240,6 +263,16 @@ export function FirewallArena({
   return (
     <section className="arena-workspace" aria-label="Agent Firewall Arena">
       <div className="arena-main-column">
+        <PaymentComparison
+          state={state}
+          report={proofReport}
+          verifying={verifyingProofs}
+          onOpenProofGuard={() => setOpenProofModalSeq((n) => n + 1)}
+          baselineMode={baselineMode}
+          onToggleBaseline={onToggleBaseline}
+          focusTrigger={compareFocusTrigger}
+        />
+
         <div
           className={`arena-stage ${state.frozen ? 'is-frozen' : ''} ${
             baselineMode && !state.frozen ? 'is-baseline' : ''
@@ -268,7 +301,7 @@ export function FirewallArena({
                 aria-pressed={baselineMode}
                 disabled={state.frozen}
               >
-                Unbounded baseline
+                Without the policy
               </button>
             </div>
           </div>
@@ -485,11 +518,11 @@ export function FirewallArena({
                     <div className="verdict-box verdict-box-breach" role="status" aria-live="polite">
                       <div className="verdict-head">
                         <ShieldBlockIcon />
-                        <span>Unbounded drain succeeded</span>
+                        <span>No policy check · hypothetical</span>
                       </div>
                       <div className="verdict-sub">
                         <span className="tabular-val">
-                          {formatXlm(state.vaultBalanceXlm)} exposed without Soroban guard
+                          Requested {formatXlm(attackEvent?.amountXlm ?? DEFAULT_CHARGE_XLM)} (settlement not measured)
                         </span>
                       </div>
                     </div>
@@ -625,7 +658,11 @@ export function FirewallArena({
             </div>
           )}
 
-          <EvidenceTools />
+          <EvidenceTools
+            onReport={setProofReport}
+            onVerifyingChange={setVerifyingProofs}
+            openModalSignal={openProofModalSeq}
+          />
           <details className="scope-disclosure">
             <summary className="scope-summary">
               <span>On-chain Soroban verification and scope</span>
@@ -906,7 +943,7 @@ export function FirewallArena({
             <div className="rail-actions">
               <button
                 type="submit"
-                className="btn btn-primary btn-full"
+                className="btn btn-charcoal btn-full"
                 disabled={busyAction !== null}
               >
                 {busyAction === 'policy'

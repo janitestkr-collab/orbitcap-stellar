@@ -14,7 +14,7 @@
     "api": "node apps/api/server.ts",
     "web:dev": "npm --prefix apps/web run dev",
     "web:build": "npm --prefix apps/web run build",
-    "test": "node --test test/regression.test.mjs test/chain-evidence.test.mjs",
+    "test": "node --test test/witness.test.mjs test/liveness.test.mjs test/history.test.mjs test/refresh.test.mjs test/judge-ui.test.mjs test/chain-evidence.test.mjs test/regression.test.mjs",
     "typecheck": "tsc --noEmit --strict --skipLibCheck --module nodenext --target es2023 --allowImportingTsExtensions apps/api/server.ts"
   },
   "dependencies": {

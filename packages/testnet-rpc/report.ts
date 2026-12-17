@@ -33,6 +33,8 @@ export const EXPECTED_CODES: Record<Key, number | null> = {
 }
 
 export const TARGET_CONSERVATIVE_ISO = '2027-01-12T20:00:00.000Z'
+// Verifier WASM hash observed on Testnet at ledger 6283264.
+export const VERIFIER_WASM_HASH = '60e8798db610bdaf3370d39ebda56ee1dc2c15ce1c3a9e28b528bfa24a06b477'
 
 export type Origin = 'rpc' | 'horizon' | 'saved' | 'none'
 export type Level = 'LIVE' | 'AT_RISK' | 'ARCHIVE' | 'OFFLINE' | 'INCOMPLETE' | 'CONFLICT'
@@ -204,6 +206,17 @@ export interface JudgeReceipt {
   details: '/api/verify-proofs'
 }
 
+export interface ExpectedPolicyPins {
+  cfo?: string
+  token?: string
+  merchant?: string
+  ruleId?: number
+  periodLedgers?: number
+  maxPerTx?: string
+  rollingLimit?: string
+  frozen?: boolean
+}
+
 export interface ExpectedPins {
   manifestId?: string
   witnessSha256?: string
@@ -211,8 +224,23 @@ export interface ExpectedPins {
   policy?: string
   verifier?: string
   token?: string
+  accountHash?: string
+  policyHash?: string
+  verifierHash?: string
+  policyBaseline?: ExpectedPolicyPins
   headers?: ReadonlyArray<{ key: Key; hash: string; ledger: number; headerHash: string }>
 }
+
+const isStellarAddress = (value: unknown): value is string =>
+  typeof value === 'string' && /^[GC][A-Z2-7]{55}$/.test(value)
+
+const isCanonicalUintStr = (value: unknown): value is string =>
+  typeof value === 'string' && /^(?:0|[1-9]\d*)$/.test(value)
+
+const SOON_THRESHOLD_SEC = 72 * 3600
+const MAX_FUTURE_SKEW_SEC = 15
+const MAX_STALE_AGE_SEC = 90
+const MAX_SECONDS_PER_LEDGER = 30
 
 export const isHex64 = (value: unknown): value is string =>
   typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
@@ -571,6 +599,17 @@ export function assertReport(
     if (expected[c.key] && c.address !== expected[c.key]) {
       failReport(`Address mismatch for ${c.key}`)
     }
+    const expectedContractHash =
+      c.key === 'account'
+        ? expected.accountHash
+        : c.key === 'policy'
+          ? expected.policyHash
+          : c.key === 'verifier'
+            ? expected.verifierHash
+            : undefined
+    if (expectedContractHash && c.expectedHash !== expectedContractHash) {
+      failReport(`Expected bytecode hash pin mismatch for ${c.key}`)
+    }
     if (c.verified === true ? c.reason !== null : c.verified !== false || !c.reason) {
       failReport(`Inconsistent verified/reason for contract ${c.key}`)
     }
@@ -584,7 +623,8 @@ export function assertReport(
           c.executable !== 'contractExecutableWasm' ||
           !isHex64(c.codeHash) ||
           c.codeHash !== c.hash ||
-          c.hash !== c.expectedHash
+          c.hash !== c.expectedHash ||
+          (expectedContractHash && c.codeHash !== expectedContractHash)
         ) {
           failReport(`WASM contract ${c.key} verified without matching bytecode digest`)
         }
@@ -598,6 +638,9 @@ export function assertReport(
   if (!isContractId(policy.account) || !isContractId(policy.address)) {
     failReport('Invalid policy addresses')
   }
+  if (typeof policy.ruleId !== 'number' || !Number.isSafeInteger(policy.ruleId) || policy.ruleId < 0) {
+    failReport('Invalid policy ruleId')
+  }
   if (expected.account && policy.account !== expected.account) failReport('Policy account mismatch')
   if (expected.policy && policy.address !== expected.policy) failReport('Policy address mismatch')
   if (policy.verified === true ? policy.reason !== null : policy.verified !== false || !policy.reason) {
@@ -606,57 +649,59 @@ export function assertReport(
   if (policy.state !== null) {
     const s = policy.state
     if (
+      !isStellarAddress(s.cfo) ||
+      !isContractId(s.token) ||
+      !Array.isArray(s.merchants) ||
+      !s.merchants.every((m) => isStellarAddress(m)) ||
       typeof s.frozen !== 'boolean' ||
       !isSafePositiveInt(s.periodLedgers) ||
-      ![s.maxPerTx, s.rollingLimit, s.remaining, s.spent, s.storedSpent].every(
-        (v) => typeof v === 'string' && /^\d+$/.test(v)
-      ) ||
-      (s.balanceStroops !== null && (typeof s.balanceStroops !== 'string' || !/^\d+$/.test(s.balanceStroops)))
+      ![s.maxPerTx, s.rollingLimit, s.remaining, s.spent, s.storedSpent].every(isCanonicalUintStr) ||
+      (s.balanceStroops !== null && !isCanonicalUintStr(s.balanceStroops))
     ) {
       failReport('Malformed policy state')
+    }
+    const rollingLimitBi = BigInt(s.rollingLimit)
+    const spentBi = BigInt(s.spent)
+    const storedSpentBi = BigInt(s.storedSpent)
+    const remainingBi = BigInt(s.remaining)
+    const expectedRemaining = rollingLimitBi > spentBi ? rollingLimitBi - spentBi : 0n
+    if (remainingBi !== expectedRemaining || storedSpentBi < spentBi) {
+      failReport('Inconsistent policy spend/remaining arithmetic')
+    }
+    if (policy.verified) {
+      const baseline = expected.policyBaseline
+      const expectedRuleId = baseline?.ruleId ?? 0
+      const expectedPeriod = baseline?.periodLedgers ?? 120
+      const expectedMaxPerTx = baseline?.maxPerTx ?? '5000000'
+      const expectedRolling = baseline?.rollingLimit ?? '50000000'
+      const expectedFrozen = baseline?.frozen ?? false
+      const expectedToken = baseline?.token ?? expected.token
+      if (
+        policy.ruleId !== expectedRuleId ||
+        s.periodLedgers !== expectedPeriod ||
+        s.maxPerTx !== expectedMaxPerTx ||
+        s.rollingLimit !== expectedRolling ||
+        s.frozen !== expectedFrozen ||
+        s.balanceStroops === null ||
+        s.merchants.length !== 1 ||
+        (baseline?.cfo && s.cfo !== baseline.cfo) ||
+        (expectedToken && s.token !== expectedToken) ||
+        (baseline?.merchant && s.merchants[0] !== baseline.merchant)
+      ) {
+        failReport('Verified policy state differs from independent baseline pins')
+      }
     }
   } else if (policy.verified) {
     failReport('Verified policy missing state')
   }
 
-  // Validate dependencies (exact 12 keys, no duplicates)
-  if (!Array.isArray(r.dependencies) || r.dependencies.length !== DEPENDENCY_KEYS.length) {
-    failReport('Expected 12 dependencies')
-  }
-  const seenDeps = new Set<string>()
-  for (const rawD of r.dependencies) {
-    if (!rawD || typeof rawD !== 'object') failReport('Invalid dependency')
-    const dep = rawD as Lifetime
-    if (!DEPENDENCY_KEYS.includes(dep.id as DependencyKey) || seenDeps.has(dep.id)) {
-      failReport(`Duplicate or unknown dependency key: ${String(dep.id)}`)
-    }
-    seenDeps.add(dep.id)
-    if (!VALID_LIFETIME_STATES.has(dep.state)) failReport(`Invalid dependency state for ${dep.id}`)
-    if (dep.liveUntil !== null && !isSafePositiveInt(dep.liveUntil)) {
-      failReport(`Invalid liveUntil for ${dep.id}`)
-    }
-    if (dep.left !== null && (typeof dep.left !== 'number' || !Number.isSafeInteger(dep.left))) {
-      failReport(`Invalid left for ${dep.id}`)
-    }
-    if (dep.state === 'ok' || dep.state === 'soon' || dep.state === 'last') {
-      if (dep.liveUntil === null || dep.left === null || dep.left < 0) {
-        failReport(`Active dependency ${dep.id} missing valid TTL`)
-      }
-      if (dep.state === 'last' && dep.left !== 0) {
-        failReport(`Last-ledger dependency ${dep.id} must have left === 0`)
-      }
-    }
-    if (dep.state === 'expired' && (dep.left === null || dep.left >= 0)) {
-      failReport(`Expired dependency ${dep.id} must have left < 0`)
-    }
-  }
-
-  // Validate transactions (exact 6 keys in order, no duplicates)
+  // Validate transactions first so we can recompute firstProof before RPC window checks
   if (!Array.isArray(r.transactions) || r.transactions.length !== PROOF_KEYS.length) {
     failReport('Expected 6 transactions')
   }
   const seenTx = new Set<string>()
   const headerPinMap = new Map(expected.headers?.map((h) => [h.key, h]) ?? [])
+  const txLedgers: number[] = []
   for (let i = 0; i < PROOF_KEYS.length; i++) {
     const rawT = r.transactions[i]
     if (!rawT || typeof rawT !== 'object') failReport('Invalid transaction row')
@@ -667,14 +712,25 @@ export function assertReport(
     }
     seenTx.add(t.key)
     if (!isHex64(t.hash)) failReport(`Invalid tx hash for ${t.key}`)
+    if (!isSafePositiveInt(t.expectedLedger)) failReport(`Invalid expectedLedger for ${t.key}`)
+    txLedgers.push(t.expectedLedger)
+    if (t.ledger !== null && !isSafePositiveInt(t.ledger)) failReport(`Invalid ledger for ${t.key}`)
     const pin = headerPinMap.get(t.key)
     if (pin) {
       if (t.hash !== pin.hash || t.expectedLedger !== pin.ledger) {
         failReport(`Pin hash/ledger mismatch for ${t.key}`)
       }
-      if (t.headerHash !== null && t.headerHash !== pin.headerHash) {
-        failReport(`Header hash mismatch for ${t.key}`)
-      }
+    }
+    if (t.headerHash !== null && !isHex64(t.headerHash)) {
+      failReport(`Invalid headerHash for ${t.key}`)
+    }
+    const requiresHeaderHash =
+      t.verified === true || t.result === 'anchored' || t.result === 'captured'
+    if (requiresHeaderHash && t.headerHash === null) {
+      failReport(`Missing headerHash for verified/anchored/captured tx ${t.key}`)
+    }
+    if (pin && t.headerHash !== null && t.headerHash !== pin.headerHash) {
+      failReport(`Header hash mismatch for ${t.key}`)
     }
     if (!VALID_ORIGINS.has(t.provider)) failReport(`Invalid provider for ${t.key}`)
     if (!VALID_EVIDENCE.has(t.result) || !VALID_EVIDENCE.has(t.trace) || !VALID_EVIDENCE.has(t.event)) {
@@ -692,6 +748,7 @@ export function assertReport(
         t.provider !== 'rpc' ||
         t.observedHash !== t.hash ||
         t.envelopeHash !== t.hash ||
+        t.headerHash === null ||
         t.ledger !== t.expectedLedger ||
         t.status !== t.expectedStatus ||
         t.code !== t.expectedCode ||
@@ -707,14 +764,283 @@ export function assertReport(
       failReport(`Saved tx ${t.key} cannot claim observedHash`)
     }
   }
+  const recomputedFirstProof = Math.min(...txLedgers)
 
-  // Validate health
+  // Validate health & independently recompute RPC window, retention, freshness, targetAt
   if (!r.health || typeof r.health !== 'object') failReport('Missing health')
   const h = r.health as ReportHealth
   if (typeof h.networkOK !== 'boolean' || typeof h.stateOK !== 'boolean' || !Array.isArray(h.issues)) {
     failReport('Malformed health object')
   }
+  if (!h.issues.every((item) => typeof item === 'string')) {
+    failReport('Malformed health.issues')
+  }
+  if (h.freshness !== 'fresh' && h.freshness !== 'stale' && h.freshness !== 'unknown') {
+    failReport('Invalid health.freshness')
+  }
   if (!isIsoUtc(h.targetAt)) failReport('Invalid health.targetAt')
+  const checkedAtMs = Date.parse(r.checkedAt as string)
+  const expectedTargetAt = computeTargetAt(checkedAtMs)
+  if (h.targetAt !== expectedTargetAt) {
+    failReport(`health.targetAt mismatch: claimed ${h.targetAt}, recomputed ${expectedTargetAt}`)
+  }
+
+  let verifiedDt: number | null = null
+  let verifiedCloseSec: number | null = null
+
+  if (h.rpc !== null) {
+    const rpc = h.rpc
+    if (!rpc || typeof rpc !== 'object') failReport('Malformed health.rpc')
+    if (
+      !isSafePositiveInt(rpc.latest) ||
+      !isSafePositiveInt(rpc.oldest) ||
+      !isSafePositiveInt(rpc.retention) ||
+      !isSafePositiveInt(rpc.firstProof) ||
+      typeof rpc.latestSec !== 'number' ||
+      !Number.isSafeInteger(rpc.latestSec) ||
+      rpc.latestSec < 0 ||
+      typeof rpc.oldestSec !== 'number' ||
+      !Number.isSafeInteger(rpc.oldestSec) ||
+      rpc.oldestSec < 0 ||
+      typeof rpc.margin !== 'number' ||
+      !Number.isSafeInteger(rpc.margin)
+    ) {
+      failReport('Malformed health.rpc fields')
+    }
+    if (!(rpc.latest > rpc.oldest && rpc.oldest >= 1)) {
+      failReport('Invalid RPC window bounds')
+    }
+    if (rpc.latest - rpc.oldest + 1 > rpc.retention) {
+      failReport('RPC window exceeds declared retention')
+    }
+    if (rpc.firstProof !== recomputedFirstProof) {
+      failReport(`RPC firstProof mismatch: claimed ${rpc.firstProof}, expected ${recomputedFirstProof}`)
+    }
+    const recomputedMargin = recomputedFirstProof - rpc.oldest
+    if (rpc.margin !== recomputedMargin) {
+      failReport(`RPC margin mismatch: claimed ${rpc.margin}, recomputed ${recomputedMargin}`)
+    }
+
+    if (rpc.latestSec > 0 && rpc.oldestSec > 0) {
+      if (rpc.latestSec > rpc.oldestSec) {
+        const dt = (rpc.latestSec - rpc.oldestSec) / (rpc.latest - rpc.oldest)
+        if (dt > 0 && dt <= MAX_SECONDS_PER_LEDGER) {
+          if (
+            typeof rpc.secondsPerLedger !== 'number' ||
+            !Number.isFinite(rpc.secondsPerLedger) ||
+            Math.abs(rpc.secondsPerLedger - dt) > 1e-9
+          ) {
+            failReport('RPC secondsPerLedger does not match window timestamps')
+          }
+          verifiedDt = dt
+        } else if (rpc.secondsPerLedger !== null) {
+          failReport('RPC secondsPerLedger must be null when ledger rate is out of bounds')
+        }
+      } else if (rpc.secondsPerLedger !== null) {
+        failReport('RPC secondsPerLedger must be null when clock is reversed')
+      }
+    } else if (rpc.secondsPerLedger !== null) {
+      failReport('RPC secondsPerLedger must be null when close timestamps are unavailable')
+    }
+
+    const retentionFilled = rpc.latest - rpc.oldest + 1 >= rpc.retention
+    const expectedRpcEdgeAt =
+      rpc.margin >= 0 && verifiedDt !== null && rpc.latestSec > 0 && retentionFilled
+        ? new Date((rpc.latestSec + verifiedDt * rpc.margin) * 1000).toISOString()
+        : null
+    if (rpc.edgeAt !== expectedRpcEdgeAt) {
+      failReport('RPC window edgeAt mismatch')
+    }
+
+    if (rpc.latestSec > 0) {
+      verifiedCloseSec = rpc.latestSec
+      const checkedAtSec = checkedAtMs / 1000
+      const clockInvalid =
+        rpc.latestSec - checkedAtSec > MAX_FUTURE_SKEW_SEC ||
+        checkedAtSec - rpc.latestSec > MAX_STALE_AGE_SEC
+      if (clockInvalid && h.freshness === 'fresh') {
+        failReport('health.freshness cannot be fresh outside clock skew bounds')
+      }
+    } else if (h.freshness === 'fresh') {
+      failReport('health.freshness cannot be fresh without confirmed RPC close time')
+    }
+  } else if (h.freshness === 'fresh') {
+    failReport('health.freshness cannot be fresh without RPC window')
+  }
+
+  const expectedOldestMargin = h.rpc ? h.rpc.margin : null
+  if (h.oldestProofMargin !== expectedOldestMargin) {
+    failReport('health.oldestProofMargin mismatch')
+  }
+
+  if (h.horizon !== null) {
+    if (
+      !h.horizon ||
+      typeof h.horizon !== 'object' ||
+      !isSafePositiveInt(h.horizon.oldest) ||
+      !isSafePositiveInt(h.horizon.latest) ||
+      h.horizon.latest < h.horizon.oldest ||
+      !isIsoUtc(h.horizon.closedAt)
+    ) {
+      failReport('Malformed health.horizon')
+    }
+  }
+
+  const reportLedger = r.ledger as number | null
+  if (reportLedger !== null && h.rpc && reportLedger < h.rpc.latest) {
+    failReport('Report ledger cannot be behind RPC window latest ledger')
+  }
+
+  // Validate dependencies (exact 12 keys, no duplicates) & independently recompute left, state, edgeAt
+  if (!Array.isArray(r.dependencies) || r.dependencies.length !== DEPENDENCY_KEYS.length) {
+    failReport('Expected 12 dependencies')
+  }
+  const targetSec = Date.parse(h.targetAt) / 1000
+  const seenDeps = new Set<string>()
+  let calcMinLeft: number | null = null
+  const depsById = new Map<string, Lifetime>()
+  for (const rawD of r.dependencies) {
+    if (!rawD || typeof rawD !== 'object') failReport('Invalid dependency')
+    const dep = rawD as Lifetime
+    if (!DEPENDENCY_KEYS.includes(dep.id as DependencyKey) || seenDeps.has(dep.id)) {
+      failReport(`Duplicate or unknown dependency key: ${String(dep.id)}`)
+    }
+    seenDeps.add(dep.id)
+    depsById.set(dep.id, dep)
+    if (!VALID_LIFETIME_STATES.has(dep.state)) failReport(`Invalid dependency state for ${dep.id}`)
+    if (dep.liveUntil !== null && !isSafePositiveInt(dep.liveUntil)) {
+      failReport(`Invalid liveUntil for ${dep.id}`)
+    }
+    if (dep.left !== null && (typeof dep.left !== 'number' || !Number.isSafeInteger(dep.left))) {
+      failReport(`Invalid left for ${dep.id}`)
+    }
+    if (dep.edgeAt !== null && !isIsoUtc(dep.edgeAt)) {
+      failReport(`Invalid edgeAt for ${dep.id}`)
+    }
+
+    if (dep.liveUntil === null || reportLedger === null) {
+      if (dep.left !== null) {
+        failReport(`Dependency ${dep.id} cannot report left without liveUntil and report ledger`)
+      }
+      if (dep.edgeAt !== null) {
+        failReport(`Dependency ${dep.id} cannot report edgeAt without liveUntil and report ledger`)
+      }
+      if (dep.state !== 'missing' && dep.state !== 'invalid') {
+        failReport(`Dependency ${dep.id} without liveUntil must be missing or invalid`)
+      }
+    } else {
+      const expectedLeft = dep.liveUntil - reportLedger
+      if (dep.left !== expectedLeft) {
+        failReport(`Dependency ${dep.id} left mismatch: claimed ${String(dep.left)}, recomputed ${expectedLeft}`)
+      }
+      if (dep.state === 'invalid') {
+        if (dep.edgeAt !== null) {
+          failReport(`Invalid dependency ${dep.id} must have null edgeAt`)
+        }
+      } else {
+        const expectedEdgeAt =
+          expectedLeft >= 0 && verifiedDt !== null && verifiedCloseSec !== null
+            ? new Date((verifiedCloseSec + verifiedDt * expectedLeft) * 1000).toISOString()
+            : null
+        if (dep.edgeAt !== expectedEdgeAt) {
+          failReport(`Dependency ${dep.id} edgeAt mismatch`)
+        }
+        let expectedDepState: LifetimeState
+        if (expectedLeft < 0) {
+          expectedDepState = 'expired'
+        } else if (expectedLeft === 0) {
+          expectedDepState = 'last'
+        } else {
+          const secondsLeft = verifiedDt !== null ? expectedLeft * verifiedDt : null
+          const neededLedgers =
+            verifiedDt !== null && verifiedCloseSec !== null && Number.isFinite(targetSec)
+              ? Math.ceil(Math.max(0, targetSec - verifiedCloseSec) / verifiedDt)
+              : null
+          const covers = neededLedgers !== null ? expectedLeft >= neededLedgers : false
+          const within72h = secondsLeft !== null && secondsLeft <= SOON_THRESHOLD_SEC
+          expectedDepState = !covers || within72h ? 'soon' : 'ok'
+        }
+        if (dep.state !== expectedDepState) {
+          failReport(
+            `Dependency ${dep.id} state mismatch: claimed ${dep.state}, recomputed ${expectedDepState}`
+          )
+        }
+      }
+      if (calcMinLeft === null || expectedLeft < calcMinLeft) {
+        calcMinLeft = expectedLeft
+      }
+    }
+  }
+
+  // Recompute minLeft, shortestKey, and coversTarget
+  if (h.minLeft !== calcMinLeft) {
+    failReport(`health.minLeft mismatch: claimed ${String(h.minLeft)}, recomputed ${String(calcMinLeft)}`)
+  }
+  if (calcMinLeft === null) {
+    if (h.shortestKey !== null) failReport('health.shortestKey must be null when minLeft is null')
+  } else {
+    const claimedShortest = h.shortestKey ? depsById.get(h.shortestKey) : null
+    if (!claimedShortest || claimedShortest.left !== calcMinLeft) {
+      failReport('health.shortestKey does not match minimum dependency left')
+    }
+  }
+
+  let expectedCoversTarget: boolean | null = null
+  if (calcMinLeft !== null && verifiedDt !== null && verifiedCloseSec !== null) {
+    const needed = Math.ceil(Math.max(0, targetSec - verifiedCloseSec) / verifiedDt)
+    expectedCoversTarget = calcMinLeft >= needed
+  } else if (calcMinLeft !== null && calcMinLeft < 0) {
+    expectedCoversTarget = false
+  }
+  if (h.coversTarget !== expectedCoversTarget) {
+    failReport(
+      `health.coversTarget mismatch: claimed ${String(h.coversTarget)}, recomputed ${String(expectedCoversTarget)}`
+    )
+  }
+
+  // Recompute validUntil = min(checkedAt + 60s, newestClose + 90s, earliest active edgeAt)
+  let expectedValidUntil: string | null = null
+  if (h.networkOK && reportLedger !== null) {
+    const candidates: number[] = [checkedAtMs + 60_000]
+    if (verifiedCloseSec !== null) {
+      candidates.push((verifiedCloseSec + 90) * 1000)
+    }
+    for (const dep of depsById.values()) {
+      if (dep.edgeAt) {
+        const ms = Date.parse(dep.edgeAt)
+        if (Number.isFinite(ms)) candidates.push(ms)
+      }
+    }
+    if (h.rpc?.edgeAt) {
+      const ms = Date.parse(h.rpc.edgeAt)
+      if (Number.isFinite(ms)) candidates.push(ms)
+    }
+    expectedValidUntil = new Date(Math.min(...candidates)).toISOString()
+  }
+  if (r.validUntil !== expectedValidUntil) {
+    failReport(`validUntil mismatch: claimed ${String(r.validUntil)}, recomputed ${String(expectedValidUntil)}`)
+  }
+
+  // Check networkOK / stateOK consistency
+  if (
+    h.networkOK &&
+    (h.issues.includes('NETWORK_MISMATCH') ||
+      h.issues.includes('UNSUPPORTED_PROTOCOL') ||
+      h.issues.includes('RPC_NETWORK_UNAVAILABLE'))
+  ) {
+    failReport('health.networkOK=true contradicts network issues')
+  }
+  if (h.stateOK) {
+    const allContractsVerified = (r.contracts as ContractCheck[]).every((c) => c.verified === true)
+    if (
+      !allContractsVerified ||
+      !policy.verified ||
+      h.issues.includes('LEDGER_DRIFT') ||
+      h.issues.includes('RESTORE_REQUIRED')
+    ) {
+      failReport('health.stateOK=true contradicts contract/policy/drift status')
+    }
+  }
 
   const report = r as unknown as Report
 
@@ -726,6 +1052,7 @@ export function assertReport(
       !isHex64(allowedRow.rootHash) ||
       !isHex64(postFreezeRow.rootHash) ||
       allowedRow.rootHash !== postFreezeRow.rootHash ||
+      allowedRow.hash === postFreezeRow.hash ||
       allowedRow.agentSignature !== true ||
       postFreezeRow.agentSignature !== true ||
       allowedRow.cfoSignature !== true ||
@@ -736,14 +1063,12 @@ export function assertReport(
   }
 
   // Re-run classify independently to prevent forged top-level level/verified!
-  // Note: do NOT pass live wall-clock nowMs to reject historically valid exported reports,
-  // unless caller explicitly passed nowMs to enforce current freshness.
   const recomputed = classify(report)
   if (recomputed.level !== report.level || recomputed.verified !== report.verified) {
     failReport(`Level mismatch: claimed ${report.level}, recomputed ${recomputed.level}`)
   }
   if (nowMs !== undefined && report.level === 'LIVE' && isReportStale(report, nowMs)) {
-    // Still a valid structure, caller can detect staleness via isReportStale(report, nowMs)
+    // Valid historical report structure; caller detects expiry via isReportStale(report, nowMs).
   }
 
   return report

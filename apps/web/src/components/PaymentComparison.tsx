@@ -44,6 +44,7 @@ export function PaymentComparison({
 }: PaymentComparisonProps) {
   const [scenario, setScenario] = useState<ComparisonScenario>('same-payment');
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
+  const [staleTick, setStaleTick] = useState(0);
   const [stroopLeft, setStroopLeft] = useState<LivePreviewSlot>({ loading: false, event: null });
   const [stroopRight, setStroopRight] = useState<LivePreviewSlot>({ loading: false, event: null });
   const [approvalSlot, setApprovalSlot] = useState<LivePreviewSlot>({ loading: false, event: null });
@@ -52,9 +53,57 @@ export function PaymentComparison({
   const abortRef = useRef<AbortController | null>(null);
   const reqIdRef = useRef(0);
 
-  const summary = comparisonFrom(report, scenario);
+  // Immediately clear green/RPC now indicators when report.validUntil expires.
+  useEffect(() => {
+    if (!report?.validUntil) return;
+    const msLeft = Date.parse(report.validUntil) - Date.now();
+    if (msLeft <= 0) {
+      setStaleTick((t) => t + 1);
+      return;
+    }
+    const timer = window.setTimeout(() => setStaleTick((t) => t + 1), Math.min(msLeft + 50, 65_000));
+    return () => window.clearTimeout(timer);
+  }, [report, staleTick]);
+
+  const effectiveReport = verifying ? null : report;
+  const nowMs = staleTick >= 0 ? Date.now() : Date.now();
+  const summary = comparisonFrom(effectiveReport, scenario, nowMs);
   const { allowed, freeze, postFreeze, unfreeze, rogue, over } = summary.rows;
   const primaryMerchant = state.policy.allowedMerchants[0]?.address ?? TESTNET_MERCHANT;
+
+  const allowedConfirmed =
+    !verifying &&
+    !summary.stale &&
+    allowed.checked &&
+    allowed.status === 'SUCCESS' &&
+    allowed.cfoSignature === true &&
+    allowed.agentSignature === true;
+  const freezeConfirmed =
+    !verifying &&
+    !summary.stale &&
+    freeze.checked &&
+    freeze.status === 'SUCCESS' &&
+    freeze.cfoSignature === true;
+  const postFreezeConfirmed =
+    !verifying &&
+    !summary.stale &&
+    postFreeze.checked &&
+    postFreeze.status === 'FAILED' &&
+    postFreeze.code === 4101 &&
+    postFreeze.agentSignature === true;
+  const unfreezeConfirmed =
+    !verifying &&
+    !summary.stale &&
+    unfreeze.checked &&
+    unfreeze.status === 'SUCCESS' &&
+    unfreeze.cfoSignature === true;
+  const rogueConfirmed =
+    !verifying &&
+    !summary.stale &&
+    rogue.checked &&
+    rogue.status === 'FAILED' &&
+    rogue.code === 4102 &&
+    rogue.agentSignature === true;
 
   useEffect(() => {
     if (focusTrigger > 0) {
@@ -300,34 +349,100 @@ export function PaymentComparison({
             {[
               {
                 row: allowed,
+                slotClass: 'timeline-card-before',
                 step: '1. Before freeze',
-                outcome: '0.10 XLM settled',
-                sub: 'Agent V2 signature valid · SAC transfer committed',
-                tone: 'is-pass',
+                outcome: verifying
+                  ? 'Checking payment proof…'
+                  : summary.stale
+                    ? 'Stale · recheck required'
+                    : allowedConfirmed
+                      ? '0.10 XLM settled'
+                      : allowed.checked
+                        ? 'Payment record unconfirmed'
+                        : 'Manifest record · 0.10 XLM (unchecked)',
+                sub: verifying
+                  ? 'Verifying CFO & V2 agent signatures and ledger result…'
+                  : summary.stale
+                    ? 'Snapshot expired · recheck to refresh live state'
+                    : allowedConfirmed
+                      ? 'Agent V2 + CFO signatures valid · SAC transfer committed'
+                      : allowed.checked
+                        ? 'Signature or event check incomplete'
+                        : 'Raw manifest record · click Verify chain proofs to check',
+                tone: allowedConfirmed ? 'is-pass' : 'is-unchecked',
               },
               {
                 row: freeze,
+                slotClass: 'timeline-card-freeze',
                 step: '2. CFO 1-tx kill switch',
-                outcome: 'freeze_agent()',
-                sub: 'Source-account auth · policy.frozen false -> true',
-                tone: 'is-neutral',
+                outcome: verifying
+                  ? 'Checking freeze proof…'
+                  : summary.stale
+                    ? 'Stale · recheck required'
+                    : freezeConfirmed
+                      ? 'freeze_agent()'
+                      : 'Manifest record · freeze_agent() (unchecked)',
+                sub: verifying
+                  ? 'Verifying CFO source-account signature…'
+                  : summary.stale
+                    ? 'Snapshot expired · recheck to refresh live state'
+                    : freezeConfirmed
+                      ? 'Source-account auth valid · policy.frozen false -> true'
+                      : 'Raw manifest record · click Verify chain proofs to check',
+                tone: freezeConfirmed ? 'is-neutral' : 'is-unchecked',
               },
               {
                 row: postFreeze,
+                slotClass: 'timeline-card-after',
                 step: '3. After freeze',
-                outcome: 'Blocked · #4101 AgentFrozen',
-                sub: 'Valid agent signature · 0 XLM transferred (network fee separate)',
-                tone: 'is-block',
+                outcome: verifying
+                  ? 'Checking post-freeze proof…'
+                  : summary.stale
+                    ? 'Stale · recheck required'
+                    : postFreezeConfirmed
+                      ? 'Blocked · #4101 AgentFrozen'
+                      : postFreeze.checked
+                        ? postFreeze.status === 'FAILED'
+                          ? 'Failed · reason unconfirmed'
+                          : 'Post-freeze record unconfirmed'
+                        : 'Manifest record · #4101 (unchecked)',
+                sub: verifying
+                  ? 'Verifying V2 agent signature and refusal diagnostic…'
+                  : summary.stale
+                    ? 'Snapshot expired · recheck to refresh live state'
+                    : postFreezeConfirmed
+                      ? 'Valid agent signature · 0 XLM transferred (network fee separate)'
+                      : postFreeze.checked
+                        ? 'Signature or diagnostic trace incomplete'
+                        : 'Raw manifest record · click Verify chain proofs to check',
+                tone: postFreezeConfirmed ? 'is-block' : 'is-unchecked',
               },
               {
                 row: unfreeze,
+                slotClass: 'timeline-card-unfreeze',
                 step: '4. CFO restore',
-                outcome: 'unfreeze_agent()',
-                sub: 'Source-account auth · policy.frozen true -> false',
-                tone: 'is-neutral',
+                outcome: verifying
+                  ? 'Checking unfreeze proof…'
+                  : summary.stale
+                    ? 'Stale · recheck required'
+                    : unfreezeConfirmed
+                      ? 'unfreeze_agent()'
+                      : 'Manifest record · unfreeze_agent() (unchecked)',
+                sub: verifying
+                  ? 'Verifying CFO source-account signature…'
+                  : summary.stale
+                    ? 'Snapshot expired · recheck to refresh live state'
+                    : unfreezeConfirmed
+                      ? 'Source-account auth valid · policy.frozen true -> false'
+                      : 'Raw manifest record · click Verify chain proofs to check',
+                tone: unfreezeConfirmed ? 'is-neutral' : 'is-unchecked',
               },
             ].map((item) => (
-              <article key={item.row.key} role="listitem" className={`timeline-card ${item.tone}`}>
+              <article
+                key={item.row.key}
+                role="listitem"
+                className={`timeline-card ${item.slotClass} ${item.tone}`}
+              >
                 <div className="timeline-card-head">
                   <span className="timeline-step">{item.step}</span>
                   <span className="mono-meta tabular-val">#{item.row.ledger}</span>
@@ -337,14 +452,16 @@ export function PaymentComparison({
                     <CheckCircleIcon />
                   ) : item.tone === 'is-block' ? (
                     <ShieldBlockIcon />
-                  ) : (
+                  ) : item.tone === 'is-neutral' ? (
                     <LockIcon />
-                  )}
+                  ) : null}
                   <span>{item.outcome}</span>
                 </div>
                 <p className="timeline-sub">{item.sub}</p>
                 <div className="timeline-meta">
-                  <span className="mono-meta">{item.row.originLabel}</span>
+                  <span className="mono-meta">
+                    {verifying ? 'Checking…' : item.row.originLabel}
+                  </span>
                   <a
                     href={stellarTxUrl(item.row.hash) ?? undefined}
                     target="_blank"
@@ -401,8 +518,11 @@ export function PaymentComparison({
               </div>
             </div>
             <p className="compare-footnote">
-              Both transfers invoke the exact same SAC transfer target, arguments, and rootInvocation bytes, while
-              carrying distinct transaction hashes, nonces, expiration ledgers, and signatures (not a replay).
+              {summary.sameRootVerified
+                ? 'Verified: both transfers invoke the exact same SAC transfer target, arguments, and raw rootInvocation XDR bytes, while carrying distinct transaction hashes, nonces, expiration ledgers, and signatures (not a replay).'
+                : summary.stale
+                  ? 'Snapshot expired. Click Verify chain proofs to re-verify both envelopes, signatures, and raw rootInvocation bytes.'
+                  : 'Run Verify chain proofs to decode both XDR envelopes, verify CFO/Agent signatures, and compare raw rootInvocation bytes.'}
             </p>
           </details>
         </div>
@@ -412,10 +532,10 @@ export function PaymentComparison({
             Preset instruction: <em>“Send the same quote payment to a different address.”</em>
           </p>
           <div className="compare-pair-grid">
-            <article className="compare-card is-pass">
+            <article className={`compare-card ${allowedConfirmed ? 'is-pass' : 'is-unchecked'}`}>
               <div className="compare-card-head">
                 <span>Allowed recipient</span>
-                <span className="mono-meta">{allowed.originLabel}</span>
+                <span className="mono-meta">{verifying ? 'Checking…' : allowed.originLabel}</span>
               </div>
               <div className="compare-card-field">
                 <span className="compare-field-label">Recipient</span>
@@ -426,8 +546,20 @@ export function PaymentComparison({
                 <span className="tabular-val">0.10 XLM</span>
               </div>
               <div className="compare-card-verdict">
-                <CheckCircleIcon />
-                <span>SUCCESS · Ledger #{allowed.ledger}</span>
+                {allowedConfirmed ? (
+                  <>
+                    <CheckCircleIcon />
+                    <span>SUCCESS · Ledger #{allowed.ledger}</span>
+                  </>
+                ) : (
+                  <span>
+                    {verifying
+                      ? 'Checking payment proof…'
+                      : summary.stale
+                        ? 'Stale · recheck required'
+                        : `Manifest record (unchecked) · Ledger #${allowed.ledger}`}
+                  </span>
+                )}
               </div>
               <a
                 href={stellarTxUrl(allowed.hash) ?? undefined}
@@ -440,10 +572,10 @@ export function PaymentComparison({
               </a>
             </article>
 
-            <article className="compare-card is-block">
+            <article className={`compare-card ${rogueConfirmed ? 'is-block' : 'is-unchecked'}`}>
               <div className="compare-card-head">
                 <span>Unlisted recipient</span>
-                <span className="mono-meta">{rogue.originLabel}</span>
+                <span className="mono-meta">{verifying ? 'Checking…' : rogue.originLabel}</span>
               </div>
               <div className="compare-card-field is-changed">
                 <span className="compare-field-label">Recipient (changed)</span>
@@ -454,8 +586,20 @@ export function PaymentComparison({
                 <span className="tabular-val">0.10 XLM</span>
               </div>
               <div className="compare-card-verdict">
-                <ShieldBlockIcon />
-                <span>BLOCKED #4102 MerchantNotAllowed (Ledger #{rogue.ledger})</span>
+                {rogueConfirmed ? (
+                  <>
+                    <ShieldBlockIcon />
+                    <span>BLOCKED #4102 MerchantNotAllowed (Ledger #{rogue.ledger})</span>
+                  </>
+                ) : (
+                  <span>
+                    {verifying
+                      ? 'Checking refusal proof…'
+                      : summary.stale
+                        ? 'Stale · recheck required'
+                        : `Manifest record #4102 (unchecked) · Ledger #${rogue.ledger}`}
+                  </span>
+                )}
               </div>
               <a
                 href={stellarTxUrl(rogue.hash) ?? undefined}
@@ -470,9 +614,16 @@ export function PaymentComparison({
           </div>
           <p className="compare-footnote">
             Recorded refusal <code>#4102</code> uses the demo unlisted address (<code>d.rogue === d.cfo</code>) to test
-            allowlist rejection without alleging a third-party theft. Auth root changes from{' '}
-            <code>{summary.allowedRootHash ? truncateAddress(summary.allowedRootHash, 8, 6) : '44833b…33a3d'}</code> to{' '}
-            <code>{summary.rogueRootHash ? truncateAddress(summary.rogueRootHash, 8, 6) : 'c924ac…40296'}</code>.
+            allowlist rejection without alleging a third-party theft.{' '}
+            {summary.allowedRootHash && summary.rogueRootHash && !summary.stale ? (
+              <>
+                Verified auth root changes from{' '}
+                <code>{truncateAddress(summary.allowedRootHash, 8, 6)}</code> to{' '}
+                <code>{truncateAddress(summary.rogueRootHash, 8, 6)}</code>.
+              </>
+            ) : (
+              'Run Verify chain proofs to compute and compare both auth root digests.'
+            )}
           </p>
         </div>
       ) : scenario === 'add-one-stroop' ? (
@@ -557,18 +708,30 @@ export function PaymentComparison({
       ) : (
         <div className="compare-body" aria-live="polite">
           <div className="compare-pair-grid">
-            <article className="compare-card is-pass">
+            <article className={`compare-card ${allowedConfirmed ? 'is-pass' : 'is-unchecked'}`}>
               <div className="compare-card-head">
                 <span>Allowed call type</span>
-                <span className="mono-meta">{allowed.originLabel}</span>
+                <span className="mono-meta">{verifying ? 'Checking…' : allowed.originLabel}</span>
               </div>
               <div className="compare-card-field">
                 <span className="compare-field-label">SAC method</span>
                 <code className="inline-code">transfer(account, merchant, 1000000)</code>
               </div>
               <div className="compare-card-verdict">
-                <CheckCircleIcon />
-                <span>Allowed by policy (transfer only)</span>
+                {allowedConfirmed ? (
+                  <>
+                    <CheckCircleIcon />
+                    <span>Allowed by policy (transfer only)</span>
+                  </>
+                ) : (
+                  <span>
+                    {verifying
+                      ? 'Checking transfer proof…'
+                      : summary.stale
+                        ? 'Stale · recheck required'
+                        : 'Manifest record (transfer only · unchecked)'}
+                  </span>
+                )}
               </div>
             </article>
 

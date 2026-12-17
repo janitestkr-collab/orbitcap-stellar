@@ -41,6 +41,7 @@ import {
   type TxRow,
 } from './report.ts'
 import {
+  bytesEqual,
   verifyWitnessBundle,
   type DeploymentWithProofs,
   type ProofPins,
@@ -183,15 +184,30 @@ export async function verifyProofs(
 
   let networkOK = false
   if (networkInfo) {
+    const protoVer = parseCanonicalInt(networkInfo.protocolVersion)
     if (networkInfo.passphrase !== Networks.TESTNET) {
       issues.push('NETWORK_MISMATCH')
-    } else if (Number(networkInfo.protocolVersion) !== EXPECTED_PROTOCOL_VERSION) {
+    } else if (protoVer === null || protoVer !== EXPECTED_PROTOCOL_VERSION) {
       issues.push('UNSUPPORTED_PROTOCOL')
     } else {
       networkOK = true
     }
   } else {
     issues.push(deadlineHit ? 'DEADLINE_EXCEEDED' : 'RPC_NETWORK_UNAVAILABLE')
+  }
+
+  let driftRetried = false
+  const refetchCurrentState = async () => {
+    const [health2, snap2, st2] = await Promise.all([
+      readRpc('getHealth', {}, ctx).catch(captureErr),
+      readRpc('getLedgerEntries', { keys: encodedKeys }, ctx).catch(captureErr),
+      simulate(ctx, d, d.policy, 'state', ruleArgs(d)).catch(captureErr),
+    ])
+    const bal2 = await simulate(ctx, d, d.token, 'balance', [address(d.account)]).catch(captureErr)
+    if (health2) rpcHealth = health2
+    if (snap2) snapshot = snap2
+    if (st2) simState = st2
+    if (bal2) simBalance = bal2
   }
 
   if (!deadlineHit && networkOK) {
@@ -208,20 +224,15 @@ export async function verifyProofs(
       simBalance?.latestLedger,
     ])
     if (driftCheck1.drift > MAX_LEDGER_DRIFT) {
-      const [snap2, st2, bal2] = await Promise.all([
-        readRpc('getLedgerEntries', { keys: encodedKeys }, ctx).catch(captureErr),
-        simulate(ctx, d, d.policy, 'state', ruleArgs(d)).catch(captureErr),
-        simulate(ctx, d, d.token, 'balance', [address(d.account)]).catch(captureErr),
-      ])
-      if (snap2) snapshot = snap2
-      if (st2) simState = st2
-      if (bal2) simBalance = bal2
+      driftRetried = true
+      await refetchCurrentState()
       const driftCheck2 = readLedgerSet([
+        rpcHealth?.latestLedger,
         snapshot?.latestLedger,
         simState?.latestLedger,
         simBalance?.latestLedger,
       ])
-      if (driftCheck2.drift > MAX_LEDGER_DRIFT) {
+      if (driftCheck2.drift > MAX_LEDGER_DRIFT && !issues.includes('LEDGER_DRIFT')) {
         issues.push('LEDGER_DRIFT')
       }
     }
@@ -237,6 +248,7 @@ export async function verifyProofs(
   }
   const transactions: TxRow[] = []
   const txBounds: TxWindowBound[] = []
+  const rootBytesByKey = new Map<string, Uint8Array | null>()
 
   for (let i = 0; i < PROOF_KEYS.length; i += 3) {
     const batch = PROOF_KEYS.slice(i, i + 3)
@@ -255,6 +267,7 @@ export async function verifyProofs(
     )
     for (const outcome of outcomes) {
       transactions.push(outcome.row)
+      rootBytesByKey.set(outcome.row.key, outcome.rootXdrBytes ?? null)
       if (outcome.txBound) txBounds.push(outcome.txBound)
       if (outcome.issue && !issues.includes(outcome.issue)) {
         issues.push(outcome.issue)
@@ -262,14 +275,30 @@ export async function verifyProofs(
     }
   }
 
-  // 5. Window & clock math
-  const ledgerAgg = readLedgerSet([
+  // 5. Window & clock math — enforce ledger drift across the FULL ledgerAgg including getTransaction ledgers!
+  let ledgerAgg = readLedgerSet([
     rpcHealth?.latestLedger,
     snapshot?.latestLedger,
     simState?.latestLedger,
     simBalance?.latestLedger,
     ...txBounds.map((b) => b.latestLedger),
   ])
+  if (ledgerAgg.drift > MAX_LEDGER_DRIFT) {
+    if (!driftRetried && !deadlineHit && networkOK) {
+      driftRetried = true
+      await refetchCurrentState()
+      ledgerAgg = readLedgerSet([
+        rpcHealth?.latestLedger,
+        snapshot?.latestLedger,
+        simState?.latestLedger,
+        simBalance?.latestLedger,
+        ...txBounds.map((b) => b.latestLedger),
+      ])
+    }
+    if (ledgerAgg.drift > MAX_LEDGER_DRIFT && !issues.includes('LEDGER_DRIFT')) {
+      issues.push('LEDGER_DRIFT')
+    }
+  }
   const L = ledgerAgg.max
 
   const win = measureWindow(rpcHealth, txBounds, nowFn(), firstProof)
@@ -278,16 +307,19 @@ export async function verifyProofs(
   }
 
   // If rpcHealth existed but no close time was returned by getTransaction (e.g. RPC outage or partial),
-  // fall back to getLatestLedger for freshness if budget permits.
+  // fall back to getLatestLedger for freshness if budget permits. NEVER promote unknown close time to fresh!
   let freshness = win.freshness
   let latestCloseSec = win.window && win.window.latestSec > 0 ? win.window.latestSec : null
   if (rpcHealth && latestCloseSec === null && !deadlineHit) {
-    const latestInfo = await readRpc('getLatestLedger', {}, ctx).catch(() => null) as
+    const latestInfo = (await readRpc('getLatestLedger', {}, ctx).catch(() => null)) as
       | (Api.RawGetLatestLedgerResponse & { closeTime?: string | number })
       | null
     const closeSec = parseCanonicalInt(latestInfo?.closeTime)
     if (closeSec !== null && closeSec > 0) {
       latestCloseSec = closeSec
+      if (win.window) {
+        win.window.latestSec = closeSec
+      }
       const nowSec = nowFn() / 1000
       if (closeSec - nowSec > 15) {
         freshness = 'stale'
@@ -298,12 +330,10 @@ export async function verifyProofs(
       } else {
         freshness = 'fresh'
       }
-    } else if (win.window && win.window.oldest > 0 && win.window.latest > win.window.oldest && freshness === 'unknown') {
-      // No closeTime provided by mock or server: treat as fresh only if no clock issues were flagged
-      if (!issues.some((i) => i.startsWith('RPC_CLOCK') || i === 'RPC_HEALTH_UNAVAILABLE')) {
-        freshness = 'fresh'
-      }
     }
+  }
+  if (rpcHealth && freshness === 'unknown' && !issues.includes('RPC_CLOCK_UNKNOWN')) {
+    issues.push('RPC_CLOCK_UNKNOWN')
   }
 
   const clock: ClockEstimate | null =
@@ -344,19 +374,28 @@ export async function verifyProofs(
     coversTarget = false
   }
 
-  // sameRoot: true ONLY when both allowed & postFreeze have verified signatures and identical 64-hex rootHash
+  // sameRoot: true ONLY when both allowed & postFreeze have verified signatures,
+  // direct raw XDR rootInvocation byte equality, AND matching 64-hex SHA-256 digests (§2.2).
   const allowedRow = transactions.find((t) => t.key === 'allowed')!
   const postFreezeRow = transactions.find((t) => t.key === 'postFreeze')!
+  const allowedRootBytes = rootBytesByKey.get('allowed') ?? null
+  const postFreezeRootBytes = rootBytesByKey.get('postFreeze') ?? null
   let sameRoot: boolean | null = null
   if (
     isHex64(allowedRow.rootHash) &&
     isHex64(postFreezeRow.rootHash) &&
+    allowedRootBytes instanceof Uint8Array &&
+    postFreezeRootBytes instanceof Uint8Array &&
+    allowedRootBytes.byteLength > 0 &&
     allowedRow.cfoSignature === true &&
     allowedRow.agentSignature === true &&
     postFreezeRow.cfoSignature === true &&
     postFreezeRow.agentSignature === true
   ) {
-    sameRoot = allowedRow.rootHash === postFreezeRow.rootHash && allowedRow.hash !== postFreezeRow.hash
+    sameRoot =
+      bytesEqual(allowedRootBytes, postFreezeRootBytes) &&
+      allowedRow.rootHash === postFreezeRow.rootHash &&
+      allowedRow.hash !== postFreezeRow.hash
   }
 
   // Compute validUntil = min(checkedAt + 60s, newestClose + 90s, earliest active edgeAt)

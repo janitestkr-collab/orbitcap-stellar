@@ -113,24 +113,26 @@ export function FirewallArena({
 }: FirewallArenaProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [proofReport, setProofReport] = useState<Report | null>(null);
-  const [verifyingProofs, setVerifyingProofs] = useState(false);
+  const [initialVerifying, setInitialVerifying] = useState(true);
+  const [modalVerifying, setModalVerifying] = useState(false);
   const [openProofModalSeq, setOpenProofModalSeq] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
-    setVerifyingProofs(true);
+    setInitialVerifying(true);
     verifyChain(controller.signal)
       .then((rep) => {
         if (!controller.signal.aborted) setProofReport(rep);
       })
       .catch(() => {
-        // Keep unchecked state silently when offline or unavailable.
+        if (!controller.signal.aborted) setProofReport(null);
       })
       .finally(() => {
-        if (!controller.signal.aborted) setVerifyingProofs(false);
+        if (!controller.signal.aborted) setInitialVerifying(false);
       });
     return () => controller.abort();
   }, []);
+  const verifyingProofs = initialVerifying || modalVerifying;
   const [maxPerTxInput, setMaxPerTxInput] = useState(
     formatXlmInputExact(state.policy.maxPerTxXlm, state.policy.maxPerTxStroops)
   );
@@ -660,7 +662,7 @@ export function FirewallArena({
 
           <EvidenceTools
             onReport={setProofReport}
-            onVerifyingChange={setVerifyingProofs}
+            onVerifyingChange={setModalVerifying}
             openModalSignal={openProofModalSeq}
           />
           <details className="scope-disclosure">

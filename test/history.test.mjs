@@ -538,3 +538,214 @@ test('H08: Wire inspector separates fresh challenge from historical payment and 
     /Invalid recorded payment receipt/
   )
 })
+
+test('H09: Missing applicationOrder/feeBump -> INCOMPLETE; contradiction -> CONFLICT; getTransaction drift -> INCOMPLETE; unknown closeTime stays unknown; non-canonical protocolVersion rejected', async () => {
+  const { d, wasms } = makeUnitDeployment()
+
+  // 1. Missing applicationOrder & feeBump on all getTransaction responses -> INCOMPLETE (0/6 verified)
+  const missingMetaStub = createStubFetch({
+    d,
+    wasms,
+    txOverride: (w) => {
+      const expectedStatus = w.key === 'allowed' || w.key === 'freeze' || w.key === 'unfreeze' ? 'SUCCESS' : 'FAILED'
+      return {
+        status: expectedStatus,
+        txHash: w.hash,
+        ledger: w.ledger,
+        // applicationOrder and feeBump intentionally omitted!
+        latestLedger: LIVE_LEDGER,
+        latestLedgerCloseTime: String(NOW_SEC - 2),
+        oldestLedger: SAFE_OLDEST,
+        oldestLedgerCloseTime: String(NOW_SEC - 2 - (LIVE_LEDGER - SAFE_OLDEST) * 5),
+        envelopeXdr: w.envelopeXdr,
+        resultXdr: w.resultXdr,
+        resultMetaXdr: w.resultMetaXdr,
+      }
+    },
+  })
+  const rMissing = await verifyProofs({
+    deployment: d,
+    pins,
+    witness: rawWitnessBytes,
+    ctx: { fetch: missingMetaStub.fetch, now: () => NOW_MS },
+  })
+  assert.equal(rMissing.level, 'INCOMPLETE')
+  assert.equal(rMissing.verified, false)
+  assert.equal(rMissing.transactions.filter((t) => t.verified).length, 0)
+  assert.ok(rMissing.health.issues.includes('RPC_MISSING_FEE_BUMP'))
+
+  // 2. Contradictory applicationOrder or non-boolean feeBump -> CONFLICT
+  const badOrderStub = createStubFetch({
+    d,
+    wasms,
+    txOverride: (w) =>
+      w.key === 'allowed'
+        ? {
+            status: 'SUCCESS',
+            txHash: w.hash,
+            ledger: w.ledger,
+            applicationOrder: w.position + 1,
+            feeBump: false,
+            latestLedger: LIVE_LEDGER,
+            latestLedgerCloseTime: String(NOW_SEC - 2),
+            oldestLedger: SAFE_OLDEST,
+            oldestLedgerCloseTime: String(NOW_SEC - 2 - (LIVE_LEDGER - SAFE_OLDEST) * 5),
+            envelopeXdr: w.envelopeXdr,
+            resultXdr: w.resultXdr,
+            resultMetaXdr: w.resultMetaXdr,
+          }
+        : undefined,
+  })
+  const rBadOrder = await verifyProofs({
+    deployment: d,
+    pins,
+    witness: rawWitnessBytes,
+    ctx: { fetch: badOrderStub.fetch, now: () => NOW_MS },
+  })
+  assert.equal(rBadOrder.level, 'CONFLICT')
+
+  const badFeeBumpStub = createStubFetch({
+    d,
+    wasms,
+    txOverride: (w) =>
+      w.key === 'allowed'
+        ? {
+            status: 'SUCCESS',
+            txHash: w.hash,
+            ledger: w.ledger,
+            applicationOrder: w.position,
+            feeBump: 'false', // non-boolean!
+            latestLedger: LIVE_LEDGER,
+            latestLedgerCloseTime: String(NOW_SEC - 2),
+            oldestLedger: SAFE_OLDEST,
+            oldestLedgerCloseTime: String(NOW_SEC - 2 - (LIVE_LEDGER - SAFE_OLDEST) * 5),
+            envelopeXdr: w.envelopeXdr,
+            resultXdr: w.resultXdr,
+            resultMetaXdr: w.resultMetaXdr,
+          }
+        : undefined,
+  })
+  const rBadFeeBump = await verifyProofs({
+    deployment: d,
+    pins,
+    witness: rawWitnessBytes,
+    ctx: { fetch: badFeeBumpStub.fetch, now: () => NOW_MS },
+  })
+  assert.equal(rBadFeeBump.level, 'CONFLICT')
+
+  // 3. Empty diagnosticEventsXdr on a failed tx -> INCOMPLETE (DIAGNOSTIC_MISSING)
+  const emptyDiagStub = createStubFetch({
+    d,
+    wasms,
+    txOverride: (w) =>
+      w.key === 'rogue'
+        ? {
+            status: 'FAILED',
+            txHash: w.hash,
+            ledger: w.ledger,
+            applicationOrder: w.position,
+            feeBump: false,
+            latestLedger: LIVE_LEDGER,
+            latestLedgerCloseTime: String(NOW_SEC - 2),
+            oldestLedger: SAFE_OLDEST,
+            oldestLedgerCloseTime: String(NOW_SEC - 2 - (LIVE_LEDGER - SAFE_OLDEST) * 5),
+            envelopeXdr: w.envelopeXdr,
+            resultXdr: w.resultXdr,
+            resultMetaXdr: w.resultMetaXdr,
+            diagnosticEventsXdr: [],
+          }
+        : undefined,
+  })
+  const rEmptyDiag = await verifyProofs({
+    deployment: d,
+    pins,
+    witness: rawWitnessBytes,
+    ctx: { fetch: emptyDiagStub.fetch, now: () => NOW_MS },
+  })
+  assert.equal(rEmptyDiag.level, 'INCOMPLETE')
+  assert.ok(rEmptyDiag.health.issues.includes('DIAGNOSTIC_MISSING'))
+
+  // 4. Ledger drift introduced by getTransaction latestLedger (> 6 ledgers ahead of health/snapshot) -> INCOMPLETE + LEDGER_DRIFT
+  const txDriftStub = createStubFetch({
+    d,
+    wasms,
+    txOverride: (w) => {
+      const expectedStatus = w.key === 'allowed' || w.key === 'freeze' || w.key === 'unfreeze' ? 'SUCCESS' : 'FAILED'
+      return {
+        status: expectedStatus,
+        txHash: w.hash,
+        ledger: w.ledger,
+        applicationOrder: w.position,
+        feeBump: false,
+        latestLedger: LIVE_LEDGER + 25,
+        latestLedgerCloseTime: String(NOW_SEC - 2),
+        oldestLedger: SAFE_OLDEST,
+        oldestLedgerCloseTime: String(NOW_SEC - 2 - (LIVE_LEDGER + 25 - SAFE_OLDEST) * 5),
+        envelopeXdr: w.envelopeXdr,
+        resultXdr: w.resultXdr,
+        resultMetaXdr: w.resultMetaXdr,
+      }
+    },
+  })
+  const rDrift = await verifyProofs({
+    deployment: d,
+    pins,
+    witness: rawWitnessBytes,
+    ctx: { fetch: txDriftStub.fetch, now: () => NOW_MS },
+  })
+  assert.equal(rDrift.level, 'INCOMPLETE')
+  assert.ok(rDrift.health.issues.includes('LEDGER_DRIFT'))
+
+  // 5. Missing closeTime on both getTransaction and getLatestLedger -> stays freshness='unknown', NEVER 'fresh'
+  const noCloseStub = createStubFetch({
+    d,
+    wasms,
+    rpcOverride: (method) => {
+      if (method === 'getLatestLedger') {
+        return Response.json({ jsonrpc: '2.0', id: 1, result: { sequence: LIVE_LEDGER, protocolVersion: 30 } })
+      }
+      return undefined
+    },
+    txOverride: (w) => {
+      const expectedStatus = w.key === 'allowed' || w.key === 'freeze' || w.key === 'unfreeze' ? 'SUCCESS' : 'FAILED'
+      return {
+        status: expectedStatus,
+        txHash: w.hash,
+        ledger: w.ledger,
+        applicationOrder: w.position,
+        feeBump: false,
+        latestLedger: LIVE_LEDGER,
+        oldestLedger: SAFE_OLDEST,
+        envelopeXdr: w.envelopeXdr,
+        resultXdr: w.resultXdr,
+        resultMetaXdr: w.resultMetaXdr,
+      }
+    },
+  })
+  const rNoClose = await verifyProofs({
+    deployment: d,
+    pins,
+    witness: rawWitnessBytes,
+    ctx: { fetch: noCloseStub.fetch, now: () => NOW_MS },
+  })
+  assert.equal(rNoClose.health.freshness, 'unknown')
+  assert.equal(rNoClose.level, 'INCOMPLETE')
+
+  // 6. Non-canonical protocolVersion ("030") rejected
+  const badProtoStub = createStubFetch({
+    d,
+    wasms,
+    rpcOverride: (method) =>
+      method === 'getNetwork'
+        ? Response.json({ jsonrpc: '2.0', id: 1, result: { passphrase: Networks.TESTNET, protocolVersion: '030' } })
+        : undefined,
+  })
+  const rBadProto = await verifyProofs({
+    deployment: d,
+    pins,
+    witness: rawWitnessBytes,
+    ctx: { fetch: badProtoStub.fetch, now: () => NOW_MS },
+  })
+  assert.equal(rBadProto.health.networkOK, false)
+  assert.equal(rBadProto.level, 'INCOMPLETE')
+})

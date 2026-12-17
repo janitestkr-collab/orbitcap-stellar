@@ -53,6 +53,7 @@ export interface ResolveOutcome {
   row: TxRow
   txBound: TxWindowBound | null
   issue: string | null
+  rootXdrBytes?: Uint8Array | null
 }
 
 function isSuccessKey(key: Key): boolean {
@@ -177,6 +178,7 @@ export async function resolveProof(
         row: savedRowFromWitness(key, d, witnessRow, 'OFFLINE_MODE'),
         txBound: null,
         issue: null,
+        rootXdrBytes: witnessRow.call.rootXdrBytes,
       }
     }
     return {
@@ -213,25 +215,33 @@ export async function resolveProof(
   let fallbackCause: string | null = null
 
   if (rpcTx && (rpcTx.status === 'SUCCESS' || rpcTx.status === 'FAILED')) {
+    const hasTxHash = rpcTx.txHash !== undefined && rpcTx.txHash !== null
     const rpcHash = typeof rpcTx.txHash === 'string' ? rpcTx.txHash : null
+    const hasLedger = rpcTx.ledger !== undefined && rpcTx.ledger !== null
     const rpcLedger = parseCanonicalInt(rpcTx.ledger)
+    const hasFeeBump = rpcTx.feeBump !== undefined && rpcTx.feeBump !== null
+    const rpcFeeBumpValid = typeof rpcTx.feeBump === 'boolean'
     const rpcFeeBump = rpcTx.feeBump === true
+    const hasAppOrder = rpcTx.applicationOrder !== undefined && rpcTx.applicationOrder !== null
     const appOrder = parseCanonicalInt(rpcTx.applicationOrder)
     const envXdr = typeof rpcTx.envelopeXdr === 'string' ? rpcTx.envelopeXdr : null
     const resXdr = typeof rpcTx.resultXdr === 'string' ? rpcTx.resultXdr : null
     const metaXdr = typeof rpcTx.resultMetaXdr === 'string' ? rpcTx.resultMetaXdr : null
+    const hasDiagField = rpcTx.diagnosticEventsXdr !== undefined && rpcTx.diagnosticEventsXdr !== null
     const diagXdr = Array.isArray(rpcTx.diagnosticEventsXdr)
       ? (rpcTx.diagnosticEventsXdr as string[])
       : undefined
 
-    // Immediate contradiction checks (never overwrite with Horizon!)
-    if (
-      rpcHash !== proof.hash ||
-      rpcLedger !== proof.ledger ||
-      rpcFeeBump ||
-      rpcTx.status !== expectedStatus ||
-      (witnessRow && appOrder !== null && appOrder !== witnessRow.row.position)
-    ) {
+    // 1. Immediate contradiction checks (CONFLICT always wins over missing fields and never falls back to Horizon!)
+    const hashConflict = hasTxHash && rpcHash !== proof.hash
+    const ledgerConflict = hasLedger && rpcLedger !== proof.ledger
+    const feeBumpConflict = hasFeeBump && (!rpcFeeBumpValid || rpcFeeBump)
+    const statusConflict = rpcTx.status !== expectedStatus
+    const appOrderConflict =
+      hasAppOrder &&
+      (appOrder === null || appOrder <= 0 || (witnessRow !== null && appOrder !== witnessRow.row.position))
+
+    if (hashConflict || ledgerConflict || feeBumpConflict || statusConflict || appOrderConflict) {
       return {
         row: {
           ...base,
@@ -241,17 +251,47 @@ export async function resolveProof(
           status: rpcTx.status as 'SUCCESS' | 'FAILED',
           cause: 'RPC_CONFLICT',
           result: 'conflict',
-          reason:
-            rpcHash !== proof.hash
-              ? 'HASH_MISMATCH'
-              : rpcLedger !== proof.ledger
-                ? 'LEDGER_MISMATCH'
-                : rpcFeeBump
+          reason: hashConflict
+            ? 'HASH_MISMATCH'
+            : ledgerConflict
+              ? 'LEDGER_MISMATCH'
+              : feeBumpConflict
+                ? rpcFeeBump
                   ? 'FEE_BUMP_FORBIDDEN'
-                  : 'STATUS_MISMATCH',
+                  : 'FEE_BUMP_INVALID'
+                : statusConflict
+                  ? 'STATUS_MISMATCH'
+                  : 'APPLICATION_ORDER_MISMATCH',
         },
         txBound,
         issue: 'RESULT_MISMATCH',
+      }
+    }
+
+    // 2. Required RPC getTransaction metadata fields (missing -> INCOMPLETE, never verified!)
+    if (rpcHash === null || rpcLedger === null || !hasFeeBump || appOrder === null) {
+      const missingReason =
+        rpcHash === null
+          ? 'RPC_MISSING_TX_HASH'
+          : rpcLedger === null
+            ? 'RPC_MISSING_LEDGER'
+            : !hasFeeBump
+              ? 'RPC_MISSING_FEE_BUMP'
+              : 'RPC_MISSING_APPLICATION_ORDER'
+      return {
+        row: {
+          ...base,
+          provider: 'rpc',
+          observedHash: rpcHash,
+          ledger: rpcLedger,
+          status: rpcTx.status as 'SUCCESS' | 'FAILED',
+          cause: missingReason,
+          result: 'missing',
+          reason: missingReason,
+          verified: false,
+        },
+        txBound,
+        issue: missingReason,
       }
     }
 
@@ -423,10 +463,9 @@ export async function resolveProof(
           }
         }
 
-        // If diagnosticEventsXdr is also present on a failed tx, it MUST agree with policy codes!
-        if (!success && diagXdr && diagXdr.length > 0) {
-          const topCodes = extractPolicyCodes(diagXdr, d.policy)
-          if (topCodes.size > 0 && (topCodes.size !== 1 || !topCodes.has(expectedCode))) {
+        // If diagnosticEventsXdr is present on a failed tx, it MUST be valid and agree with policy codes!
+        if (!success && hasDiagField) {
+          if (!diagXdr) {
             return {
               row: {
                 ...base,
@@ -451,18 +490,81 @@ export async function resolveProof(
               },
               txBound,
               issue: 'DIAGNOSTIC_MISMATCH',
+              rootXdrBytes: call.rootXdrBytes,
+            }
+          }
+          const topCodes = extractPolicyCodes(diagXdr, d.policy)
+          if (topCodes.size === 0) {
+            return {
+              row: {
+                ...base,
+                provider: 'rpc',
+                observedHash: rpcHash,
+                envelopeHash: call.hash,
+                headerHash: witnessRow?.result.headerHash ?? null,
+                rootHash: call.rootHash,
+                ledger: rpcLedger,
+                status: expectedStatus,
+                cause: 'DIAGNOSTIC_MISSING',
+                result: 'live',
+                trace: 'missing',
+                event: 'na',
+                cfoSignature: call.cfoSignature,
+                agentSignature: call.agentSignature,
+                invocation: call.invocation,
+                feeStroops,
+                txResultIndex: liveResultCheck.txResultIndex,
+                verified: false,
+                reason: 'DIAGNOSTIC_MISSING',
+              },
+              txBound,
+              issue: 'DIAGNOSTIC_MISSING',
+              rootXdrBytes: call.rootXdrBytes,
+            }
+          }
+          if (topCodes.size !== 1 || !topCodes.has(expectedCode)) {
+            return {
+              row: {
+                ...base,
+                provider: 'rpc',
+                observedHash: rpcHash,
+                envelopeHash: call.hash,
+                headerHash: witnessRow?.result.headerHash ?? null,
+                rootHash: call.rootHash,
+                ledger: rpcLedger,
+                status: expectedStatus,
+                cause: 'DIAGNOSTIC_MISMATCH',
+                result: 'live',
+                trace: 'conflict',
+                event: 'na',
+                cfoSignature: call.cfoSignature,
+                agentSignature: call.agentSignature,
+                invocation: call.invocation,
+                feeStroops,
+                txResultIndex: liveResultCheck.txResultIndex,
+                verified: false,
+                reason: 'DIAGNOSTIC_MISMATCH',
+              },
+              txBound,
+              issue: 'DIAGNOSTIC_MISMATCH',
+              rootXdrBytes: call.rootXdrBytes,
             }
           }
         }
 
-        const sigsOk = call.cfoSignature === true && (success && (key === 'freeze' || key === 'unfreeze') ? true : call.agentSignature === true)
+        const sigsOk =
+          call.cfoSignature === true &&
+          (key === 'freeze' || key === 'unfreeze' ? true : call.agentSignature === true)
+        const headerHash = witnessOk && witnessRow ? witnessRow.result.headerHash : null
+        const rowVerified = sigsOk && headerHash !== null
+        const unverifiedReason = !sigsOk ? 'SIGNATURE_UNCONFIRMED' : 'WITNESS_UNVERIFIED'
         return {
           row: {
             ...base,
             provider: 'rpc',
             observedHash: rpcHash,
             envelopeHash: call.hash,
-            headerHash: witnessRow?.result.headerHash ?? null,
+            headerHash,
             rootHash: call.rootHash,
             ledger: rpcLedger,
             status: expectedStatus,
@@ -476,11 +578,12 @@ export async function resolveProof(
             invocation: call.invocation,
             feeStroops,
             txResultIndex: liveResultCheck.txResultIndex,
-            verified: sigsOk,
-            reason: sigsOk ? null : 'SIGNATURE_UNCONFIRMED',
+            verified: rowVerified,
+            reason: rowVerified ? null : unverifiedReason,
           },
           txBound,
-          issue: sigsOk ? null : 'SIGNATURE_UNCONFIRMED',
+          issue: rowVerified ? null : unverifiedReason,
+          rootXdrBytes: call.rootXdrBytes,
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'RPC_EVIDENCE_CONFLICT'
@@ -562,6 +665,7 @@ export async function resolveProof(
         row: savedRowFromWitness(key, d, witnessRow, 'PROVIDERS_UNAVAILABLE'),
         txBound,
         issue: 'PROVIDERS_UNAVAILABLE',
+        rootXdrBytes: witnessRow.call.rootXdrBytes,
       }
     }
     return {
@@ -590,6 +694,7 @@ export async function resolveProof(
         row: savedRowFromWitness(key, d, witnessRow, 'PROVIDERS_UNAVAILABLE'),
         txBound,
         issue: 'PROVIDERS_UNAVAILABLE',
+        rootXdrBytes: witnessRow.call.rootXdrBytes,
       }
     }
     return {
@@ -810,5 +915,6 @@ export async function resolveProof(
     },
     txBound,
     issue: fallbackCause === 'RPC_GAP' ? 'RPC_GAP' : null,
+    rootXdrBytes: witnessRow.call.rootXdrBytes,
   }
 }

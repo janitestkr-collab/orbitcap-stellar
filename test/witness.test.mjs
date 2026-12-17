@@ -382,4 +382,9 @@ test('W10: Compares allowed <-> postFreeze (same root, distinct hashes) and allo
   // Refuses identical badge when signature check was not confirmed
   assert.equal(compareRoots({ ...allowedCall, agentSignature: null }, postFreezeCall), false)
   assert.equal(compareRoots(allowedCall, { ...postFreezeCall, cfoSignature: false }), false)
+
+  // P2-1: Direct raw XDR byte comparison must reject altered bytes even if rootHash string is forged to match
+  const mutatedBytes = new Uint8Array(postFreezeCall.rootXdrBytes)
+  mutatedBytes[0] ^= 0xff
+  assert.equal(compareRoots(allowedCall, { ...postFreezeCall, rootXdrBytes: mutatedBytes }), false)
 })

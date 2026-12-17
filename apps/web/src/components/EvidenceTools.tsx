@@ -255,7 +255,7 @@ function ProofResults({
         </ul>
       </details>
 
-      <h3>Contracts ({contracts.filter((c) => c.verified).length}/4)</h3>
+      <h3>Contracts ({stale ? 0 : contracts.filter((c) => c.verified).length}/4{stale ? ' · stale' : ''})</h3>
       <ul className="proof-list">
         {contracts.map((c) => (
           <li key={c.key}>
@@ -264,6 +264,8 @@ function ProofResults({
             </a>
             {c.reason ? (
               <span className="evidence-caution">{c.reason}</span>
+            ) : stale ? (
+              <span className="evidence-caution">Stale · recheck</span>
             ) : (
               <span className="mono-meta" title={c.codeHash ?? c.address}>
                 {c.codeHash ? `SHA-256 ${truncateAddress(c.codeHash, 6, 4)}` : 'Built-in SAC'}
@@ -273,12 +275,13 @@ function ProofResults({
         ))}
       </ul>
 
-      <h3>Recorded transactions ({transactions.filter((t) => t.verified).length}/6 hot RPC)</h3>
+      <h3>Recorded transactions ({stale ? 0 : transactions.filter((t) => t.verified).length}/6 hot RPC{stale ? ' · stale' : ''})</h3>
       <ul className="proof-tx-list">
         {transactions.map((tx) => {
           const isPayment = tx.key === 'allowed' || tx.key === 'rogue' || tx.key === 'over' || tx.key === 'postFreeze';
-          const sigText =
-            tx.cfoSignature === true && (!isPayment || tx.agentSignature === true)
+          const sigText = stale
+            ? 'Stale snapshot · recheck'
+            : tx.cfoSignature === true && (!isPayment || tx.agentSignature === true)
               ? isPayment
                 ? 'CFO + Agent sig ok'
                 : 'CFO sig ok'
@@ -290,17 +293,21 @@ function ProofResults({
                   {LABELS[tx.key]} <ExternalLinkIcon />
                 </a>
                 <span className="mono-meta">
-                  {tx.verified ? (
-                    <span className="proof-ok-label">Verified · </span>
+                  {!stale && tx.verified ? (
+                    <span className="proof-ok-label">Verified </span>
+                  ) : stale && tx.verified ? (
+                    <span className="evidence-caution">Stale </span>
                   ) : null}
                   {tx.code ? `#${tx.code}` : tx.status} · #{tx.ledger ?? tx.expectedLedger}
                 </span>
               </div>
               <div className="proof-tx-sources mono-meta">
                 <span>Signed request: {sigText}</span>
-                <span>Ledger result: {tx.result} ({tx.provider})</span>
+                <span>Ledger result: {stale ? 'stale' : `${tx.result} (${tx.provider})`}</span>
                 <span>
-                  {tx.expectedStatus === 'FAILED' ? `Policy reason: ${tx.trace}` : `Committed event: ${tx.event}`}
+                  {tx.expectedStatus === 'FAILED'
+                    ? `Policy reason: ${stale ? 'stale' : tx.trace}`
+                    : `Committed event: ${stale ? 'stale' : tx.event}`}
                 </span>
               </div>
               {tx.reason && (
@@ -398,17 +405,27 @@ export function EvidenceTools({ onReport, onVerifyingChange, openModalSignal }: 
   const wire = useEvidence(inspectPayment);
   const checks = useEvidence(verifyChain);
   const runChecksRef = useRef(checks.run);
+  const hasRunChecksRef = useRef(false);
+
+  const runChecks = () => {
+    hasRunChecksRef.current = true;
+    return checks.run();
+  };
 
   useEffect(() => {
-    runChecksRef.current = checks.run;
-  }, [checks.run]);
+    runChecksRef.current = runChecks;
+  });
 
   useEffect(() => {
-    onReport?.(checks.result);
+    if (hasRunChecksRef.current) {
+      onReport?.(checks.result);
+    }
   }, [checks.result, onReport]);
 
   useEffect(() => {
-    onVerifyingChange?.(checks.loading);
+    if (hasRunChecksRef.current) {
+      onVerifyingChange?.(checks.loading);
+    }
   }, [checks.loading, onVerifyingChange]);
 
   useEffect(() => {
@@ -428,7 +445,7 @@ export function EvidenceTools({ onReport, onVerifyingChange, openModalSignal }: 
     }
     const timer = window.setTimeout(() => setStaleTick((t) => t + 1), Math.min(msLeft + 50, 65_000));
     return () => window.clearTimeout(timer);
-  }, [checks.result]);
+  }, [checks.result, staleTick]);
 
   const isStale = Boolean(checks.result && staleTick >= 0 && isReportStale(checks.result, Date.now()));
 
@@ -455,7 +472,7 @@ export function EvidenceTools({ onReport, onVerifyingChange, openModalSignal }: 
           aria-haspopup="dialog"
           onClick={() => {
             dialog.current?.showModal();
-            void checks.run();
+            void runChecks();
           }}
         >
           Verify chain proofs
@@ -492,11 +509,11 @@ export function EvidenceTools({ onReport, onVerifyingChange, openModalSignal }: 
         </div>
         <div className="proof-content">
           {checks.result ? (
-            <ProofResults proof={checks.result} stale={isStale} onRecheck={() => void checks.run()} />
+            <ProofResults proof={checks.result} stale={isStale} onRecheck={() => void runChecks()} />
           ) : checks.error ? (
             <p role="alert">
               {checks.error}{' '}
-              <button className="inline-trigger" type="button" onClick={() => void checks.run()}>
+              <button className="inline-trigger" type="button" onClick={() => void runChecks()}>
                 Recheck
               </button>
             </p>
@@ -510,7 +527,7 @@ export function EvidenceTools({ onReport, onVerifyingChange, openModalSignal }: 
           <button
             className="btn btn-outline"
             type="button"
-            onClick={() => void checks.run()}
+            onClick={() => void runChecks()}
             disabled={checks.loading}
           >
             {checks.loading ? 'Checking…' : 'Recheck'}

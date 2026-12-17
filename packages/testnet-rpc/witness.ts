@@ -109,6 +109,7 @@ export interface DecodedCall {
   cfoSignature: boolean | null
   agentSignature: boolean | null
   rootHash: string
+  rootXdrBytes: Uint8Array
   invocation: PublicInvocation
   minTime: bigint | null
   maxTime: bigint | null
@@ -393,7 +394,7 @@ export async function parseWitness(
   return { witness, sha256: actualSha }
 }
 
-function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) return false
   for (let i = 0; i < a.byteLength; i++) {
     if (a[i] !== b[i]) return false
@@ -538,7 +539,8 @@ export async function checkEnvelope(
     throw new Error('AUTH_ROOT_MISMATCH')
   }
 
-  const rootHash = await sha256Hex(root.toXDR())
+  const rootXdrBytes = new Uint8Array(root.toXDR())
+  const rootHash = await sha256Hex(rootXdrBytes)
   const contract = Address.fromScAddress(call.contractAddress).toString()
   const fn = call.functionName.toString()
   const args = call.args.map((v) => scValToNative(v))
@@ -564,6 +566,7 @@ export async function checkEnvelope(
       cfoSignature,
       agentSignature: null,
       rootHash,
+      rootXdrBytes,
       invocation: { contract, fn, account: d.account, ruleId: d.ruleId },
       minTime,
       maxTime,
@@ -615,6 +618,7 @@ export async function checkEnvelope(
     cfoSignature,
     agentSignature,
     rootHash,
+    rootXdrBytes,
     invocation: {
       contract,
       fn,
@@ -940,7 +944,14 @@ export function compareRoots(a: DecodedCall | null, b: DecodedCall | null): bool
   if (a.cfoSignature !== true || b.cfoSignature !== true) return false
   if (a.agentSignature !== true || b.agentSignature !== true) return false
   if (!isHex64(a.rootHash) || !isHex64(b.rootHash)) return false
-  return a.rootHash === b.rootHash
+  if (
+    !(a.rootXdrBytes instanceof Uint8Array) ||
+    !(b.rootXdrBytes instanceof Uint8Array) ||
+    a.rootXdrBytes.byteLength === 0
+  ) {
+    return false
+  }
+  return bytesEqual(a.rootXdrBytes, b.rootXdrBytes) && a.rootHash === b.rootHash
 }
 
 export function verifyAllowedReceipt(

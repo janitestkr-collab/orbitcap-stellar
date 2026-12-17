@@ -15,6 +15,7 @@ import { parseCanonicalInt, ruleArgs, simulationValue, type RawGetHealthResponse
 import {
   CONTRACT_KEYS,
   DEPENDENCY_KEYS,
+  VERIFIER_WASM_HASH,
   type ContractCheck,
   type DependencyKey,
   type Lifetime,
@@ -24,8 +25,7 @@ import {
 } from './report.ts'
 import { asBytes, hex, sha256Hex } from './witness.ts'
 
-// Verifier WASM hash observed on Testnet at ledger 6283264.
-export const VERIFIER_WASM_HASH = '60e8798db610bdaf3370d39ebda56ee1dc2c15ce1c3a9e28b528bfa24a06b477'
+export { VERIFIER_WASM_HASH }
 export const SOON_THRESHOLD_SECONDS = 72 * 3600 // 72 hours
 export const MAX_FUTURE_SKEW_SECONDS = 15
 export const MAX_STALE_AGE_SECONDS = 90

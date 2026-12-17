@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 
 import { start as startLocalApi, stroops as serverStroops } from '../apps/api/server.ts';
 import edgeWorker from '../apps/edge-worker/worker.mjs';
+import { TransportError, readHorizon, readRpc } from '../packages/testnet-rpc/client.ts';
 import {
   DEFAULT_POLICY,
   ROGUE_DESTINATION,
@@ -679,5 +680,124 @@ test('R3-P1: Policy signature stays stable across cloned preview/error states an
     api.resetSandboxOverlay();
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('P2-transport: readRpc and readHorizon enforce redirect:manual, reject 3xx/opaqueredirect without retry, keep opaque status undefined, and cancel discarded bodies', async () => {
+  const makeStream = (tracker, mode = 'ok') =>
+    new ReadableStream({
+      start() {},
+      cancel() {
+        tracker.cancelled += 1;
+        if (mode === 'reject') return Promise.reject(new Error('cancel failed'));
+      },
+    });
+
+  const makeMockResponse = ({ status, type = 'basic', body = null, jsonValue = null }) => ({
+    status,
+    type,
+    ok: status >= 200 && status < 300,
+    headers: new Headers({ location: 'https://evil.example/leak' }),
+    body,
+    json: async () => jsonValue,
+  });
+
+  const paths = [
+    {
+      name: 'readRpc',
+      invoke: (fetchImpl) => readRpc('getNetwork', {}, { fetch: fetchImpl, callTimeoutMs: 1000 }),
+      okPayload: {
+        jsonrpc: '2.0',
+        id: 1,
+        result: { passphrase: 'Test SDF Network ; September 2015', protocolVersion: 30 },
+      },
+    },
+    {
+      name: 'readHorizon',
+      invoke: (fetchImpl) => readHorizon('/', { fetch: fetchImpl, callTimeoutMs: 1000 }),
+      okPayload: { horizon_version: '2.0.0' },
+    },
+  ];
+
+  for (const p of paths) {
+    for (const code of [300, 301, 302, 307, 308]) {
+      let calls = 0;
+      const tracker = { cancelled: 0 };
+      const mode = code === 307 ? 'reject' : 'ok';
+      await assert.rejects(
+        () =>
+          p.invoke(async (_url, init) => {
+            calls += 1;
+            assert.equal(init?.redirect, 'manual', `${p.name} must pass redirect:manual`);
+            return makeMockResponse({ status: code, body: code === 308 ? null : makeStream(tracker, mode) });
+          }),
+        (err) => {
+          assert.ok(err instanceof TransportError);
+          assert.equal(err.code, 'REDIRECT_BLOCKED');
+          assert.equal(err.status, code);
+          assert.equal(err.retryable, false);
+          assert.ok(!err.message.includes('evil.example'));
+          return true;
+        }
+      );
+      assert.equal(calls, 1, `${p.name} must not retry HTTP ${code}`);
+      assert.equal(tracker.cancelled, code === 308 ? 0 : 1, `${p.name} must cancel HTTP ${code} body`);
+    }
+
+    let opaqueCalls = 0;
+    const opaqueTracker = { cancelled: 0 };
+    await assert.rejects(
+      () =>
+        p.invoke(async (_url, init) => {
+          opaqueCalls += 1;
+          assert.equal(init?.redirect, 'manual');
+          return makeMockResponse({
+            status: 0,
+            type: 'opaqueredirect',
+            body: {
+              cancel() {
+                opaqueTracker.cancelled += 1;
+                throw new Error('sync cancel error');
+              },
+            },
+          });
+        }),
+      (err) => {
+        assert.ok(err instanceof TransportError);
+        assert.equal(err.code, 'REDIRECT_BLOCKED');
+        assert.equal(err.status, undefined, `${p.name} opaqueredirect must leave status undefined`);
+        assert.equal(err.retryable, false);
+        return true;
+      }
+    );
+    assert.equal(opaqueCalls, 1);
+    assert.equal(opaqueTracker.cancelled, 1);
+
+    for (const transient of [429, 503]) {
+      let calls = 0;
+      const tracker = { cancelled: 0 };
+      const res = await p.invoke(async (_url, init) => {
+        calls += 1;
+        assert.equal(init?.redirect, 'manual');
+        if (calls === 1) {
+          return makeMockResponse({ status: transient, body: makeStream(tracker, transient === 503 ? 'reject' : 'ok') });
+        }
+        return makeMockResponse({ status: 200, jsonValue: p.okPayload });
+      });
+      assert.equal(calls, 2, `${p.name} must retry HTTP ${transient} once`);
+      assert.equal(tracker.cancelled, 1, `${p.name} must cancel discarded HTTP ${transient} body`);
+      assert.ok(res && typeof res === 'object');
+    }
+
+    let errCalls = 0;
+    const errTracker = { cancelled: 0 };
+    await assert.rejects(() =>
+      p.invoke(async () => {
+        errCalls += 1;
+        return makeMockResponse({ status: 404, body: makeStream(errTracker) });
+      })
+    );
+    assert.equal(errCalls, 1);
+    assert.equal(errTracker.cancelled, 1);
   }
 });

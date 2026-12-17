@@ -141,6 +141,17 @@ function combineSignals(callTimeoutMs: number, external?: AbortSignal): AbortSig
   return AbortSignal.any([external, timeout])
 }
 
+function discardResponseBody(response: Response): void {
+  try {
+    const pending = response.body?.cancel?.()
+    if (pending && typeof pending.catch === 'function') {
+      pending.catch(() => {})
+    }
+  } catch {
+    // Best-effort body cleanup; never mask primary error or delay retry.
+  }
+}
+
 async function fetchWithBudget(
   url: string,
   init: RequestInit,
@@ -190,13 +201,19 @@ async function fetchWithBudget(
     }
 
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-      throw new TransportError('REDIRECT_BLOCKED', 'Redirect rejected', { status: response.status || 302 })
+      discardResponseBody(response)
+      const status =
+        response.type !== 'opaqueredirect' && response.status >= 300 && response.status < 400
+          ? response.status
+          : undefined
+      throw new TransportError('REDIRECT_BLOCKED', 'Redirect rejected', { status })
     }
 
     if ((response.status === 429 || response.status === 503) && retryAllowed) {
       const remainingAfter = budget ? budget.deadlineMs - now() : 0
       const canRetry = !budget || (budget.subrequests < budget.maxSubrequests && remainingAfter > 500)
       if (canRetry) {
+        discardResponseBody(response)
         return attempt(false)
       }
     }
@@ -303,10 +320,8 @@ export async function readRpc(
     },
     ctx
   )
-  if (response.status >= 300 && response.status < 400) {
-    throw new TransportError('REDIRECT_BLOCKED', 'RPC redirect rejected', { status: response.status })
-  }
   if (!response.ok) {
+    discardResponseBody(response)
     throw new TransportError(
       response.status === 429 || response.status >= 500 ? 'RPC_TRANSIENT' : 'RPC_HTTP_ERROR',
       `Testnet RPC unavailable (${response.status})`,
@@ -345,10 +360,8 @@ export async function readHorizon<T = Record<string, unknown>>(
     },
     ctx
   )
-  if (response.status >= 300 && response.status < 400) {
-    throw new TransportError('REDIRECT_BLOCKED', 'Horizon redirect rejected', { status: response.status })
-  }
   if (response.status === 404 || response.status === 410) {
+    discardResponseBody(response)
     throw new TransportError(
       response.status === 410 ? 'HORIZON_BEFORE_HISTORY' : 'HORIZON_NOT_FOUND',
       `Horizon ${response.status} for ${path}`,
@@ -356,6 +369,7 @@ export async function readHorizon<T = Record<string, unknown>>(
     )
   }
   if (!response.ok) {
+    discardResponseBody(response)
     throw new TransportError(
       response.status === 429 || response.status >= 500 ? 'HORIZON_TRANSIENT' : 'HORIZON_HTTP_ERROR',
       `Horizon unavailable (${response.status})`,

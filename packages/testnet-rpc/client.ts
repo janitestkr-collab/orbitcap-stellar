@@ -169,10 +169,12 @@ async function fetchWithBudget(
     const timeoutMs = budget ? Math.min(callTimeout, remaining) : callTimeout
     let response: Response
     try {
+      // Cloudflare Workers (workerd) rejects redirect:'error' at Request construction time;
+      // use 'manual' (never follows redirects) and reject 3xx/opaqueredirect explicitly below.
       response = await fetchImpl(url, {
         ...init,
         cache: 'no-store',
-        redirect: 'error',
+        redirect: 'manual',
         signal: combineSignals(timeoutMs, ctx.signal),
       })
     } catch (err) {
@@ -185,6 +187,10 @@ async function fetchWithBudget(
         isTimeout ? 'Network request timed out' : 'Network request failed',
         { retryable: true }
       )
+    }
+
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      throw new TransportError('REDIRECT_BLOCKED', 'Redirect rejected', { status: response.status || 302 })
     }
 
     if ((response.status === 429 || response.status === 503) && retryAllowed) {

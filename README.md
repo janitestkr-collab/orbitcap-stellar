@@ -10,6 +10,17 @@ An AI agent requests the same `0.10 XLM` payment to the same approved merchant t
 
 ![Same signed payment intent before and after a one-transaction freeze on Stellar Testnet.](docs/screenshots/same-call-1440.png)
 
+### Check both layers before you pay
+
+![The local guard allows a second merchant, but the deployed contract rejects it with #4102 MerchantNotAllowed.](docs/screenshots/policy-builder-1440.png)
+
+| Console view | What to look for |
+| --- | --- |
+| [Policy Rules](docs/screenshots/policy-builder-1440.png) | Select **Check live contract**. A local rule can allow a merchant while Soroban still blocks the payment. |
+| [Live Arena](docs/screenshots/live-arena-1440.png) · [Local freeze](docs/screenshots/live-frozen-1440.png) | Compare the recorded Testnet outcomes with the local kill switch simulation. |
+| [Same payment](docs/screenshots/same-call-1440.png) | The invocation roots match. The transaction hashes differ. |
+| [MPP wire](docs/screenshots/mpp-wire-1440.png) · [Proof guard](docs/screenshots/proof-guard-1440.png) | Inspect the fresh challenge, recorded payment, and verification source. |
+
 ## Guard a merchant in one minute
 
 With Node 24.10+ and the repository checked out, run `npm ci` and `npm run guard:check`.

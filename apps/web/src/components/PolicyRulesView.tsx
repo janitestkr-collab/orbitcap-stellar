@@ -413,6 +413,9 @@ export function PolicyRulesView({
           </div>
         </div>
 
+        <p className="policy-context">{state.mode === 'signed' && state.signingEnabled
+          ? 'Changes apply to the Stellar Testnet policy.'
+          : 'Overrides apply to the local sandbox. The deployed contract stays unchanged.'}</p>
         <div className="field-grid-3">
           <div className="form-field">
             <label htmlFor="policy-max-tx" className="field-label">
@@ -546,6 +549,11 @@ export function PolicyRulesView({
             <h2 className="pane-title">Live Soroban Preview Builder</h2>
           </div>
 
+          <p className="policy-context">{willRunLocalCheck
+            ? 'This check uses local policy rules.'
+            : state.mode === 'signed' && state.signingEnabled
+              ? 'Signed Testnet mode is enabled.'
+              : 'Preview a call against the deployed policy without moving funds.'}</p>
           <div className="preset-strip" role="group" aria-label="Test payment presets">
             <button type="button" className="preset-chip" onClick={() => applyPreset('allowed')}>
               Allowed {formatXlm(DEFAULT_CHARGE_XLM)}

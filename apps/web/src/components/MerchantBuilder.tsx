@@ -1,3 +1,4 @@
+import { CopyIcon } from './Icons'
 import { useState } from 'react'
 import deployment from '../../../../deployments/testnet.json'
 import { createMerchantConfig, simulateMerchant, type Merchant, type Action } from '../../../../packages/mcp-guard/policy.ts'
@@ -18,9 +19,16 @@ function caps(c: Caps) {
     formatStroopsExact(c.rolling_limit) + ' XLM across ' + c.period_ledgers + ' ledgers'
 }
 
+function CheckRow({ label, detail, allowed }: { label: string, detail: string, allowed?: boolean }) {
+  return <output className="builder-result" data-allowed={allowed}>
+    <span>{label}</span><span className="sr-only"> · </span>
+    <span className="check-pill">{detail}</span>
+  </output>
+}
+
 // Keyed by the entire draft and test input. A late response cannot update a new selection.
-function ContractCheck({ merchant, action, amount, local, children }: {
-  merchant: string, action: Action, amount: string, local?: boolean, children: React.ReactNode
+function ContractCheck({ merchant, action, amount, local, children, draftCaps }: {
+  merchant: string, action: Action, amount: string, local?: boolean, draftCaps: string, children: React.ReactNode
 }) {
   const [live, setLive] = useState<{ allowed: boolean, label: string, limits: string, code?: number }>()
   const [status, setStatus] = useState('Not checked')
@@ -56,14 +64,21 @@ function ContractCheck({ merchant, action, amount, local, children }: {
     : live.code === 4102 ? 'Blocked on-chain until added'
     : !live.allowed ? 'Blocked on-chain' : !local ? 'Blocked by local guard' : 'Both checks allow · preview only'
   return <>
-    <div className="builder-note"><strong>Live Deployed Contract Caps</strong> · {live?.limits ?? status}</div>
-    <div className="builder-line">
-      <button className="btn btn-outline" disabled={local === undefined || busy} onClick={check}>Check live contract</button>
+    <div className="builder-line check-action">
+      <button className="btn btn-primary" disabled={local === undefined || busy} onClick={check}>
+        {busy ? 'Checking…' : 'Check live contract'}
+      </button>
       <span className="builder-note">{actions[action]} · read-only transfer preview</span>
     </div>
-    {children}
-    <output className="builder-result" data-allowed={live?.allowed}>Live Soroban contract · {live?.label ?? status}</output>
-    <output className="builder-result" data-allowed={live && live.allowed && local}>Final verdict · {verdict}</output>
+    <div className="builder-checks">
+      {children}
+      <CheckRow label="Live Soroban contract" allowed={live?.allowed} detail={live?.label ?? status} />
+      <CheckRow label="Final verdict" allowed={live && live.allowed && local} detail={verdict} />
+    </div>
+    <div className="cap-pair">
+      <div><span>Draft Shared Caps</span>{draftCaps}</div>
+      <div><span>Live Deployed Contract Caps</span>{live?.limits ?? status}</div>
+    </div>
   </>
 }
 
@@ -104,22 +119,24 @@ export function MerchantBuilder() {
   return <section className="sandbox-block merchant-builder" aria-label="Multi-Merchant Policy Builder">
     <div className="builder-line">
       <h2 className="pane-title">Multi-Merchant Policy Builder</h2>
-      <span className="mono-meta">Local draft · {rows.length}/32</span>
+      <span className="draft-count">Local draft · {rows.length}/32</span>
     </div>
-    <div className="builder-line">
-      <select aria-label="Edit merchant" className="text-input" value={index}
-        onChange={e => select(Number(e.target.value))}>
-        {rows.map((r, i) => <option key={i} value={i}>{i + 1} · {truncateAddress(r.address, 6, 4) || 'New merchant'}</option>)}
-      </select>
-      <button className="btn btn-outline" disabled={rows.length >= 32} onClick={() => {
-        setRows([...rows, draft()]); select(rows.length); setCopied('')
-      }}>Add merchant</button>
-      <button className="btn btn-outline" disabled={rows.length === 1} onClick={() => {
-        setRows(rows.filter((_, i) => i !== index)); select(0); setCopied('')
-      }}>Remove</button>
-    </div>
-    <div className="field-grid-2">
+    <div className="builder-columns">
       <div className="builder-stack">
+        <div className="builder-line merchant-picker">
+          <label className="form-field"><span className="field-label">Merchant</span>
+            <select aria-label="Edit merchant" className="text-input" value={index}
+              onChange={e => select(Number(e.target.value))}>
+              {rows.map((r, i) => <option key={i} value={i}>{i + 1} · {truncateAddress(r.address, 6, 4) || 'New merchant'}</option>)}
+            </select>
+          </label>
+          <button className="btn btn-outline" disabled={rows.length >= 32} onClick={() => {
+            setRows([...rows, draft()]); select(rows.length); setCopied('')
+          }}>Add merchant</button>
+          <button className="btn btn-outline" disabled={rows.length === 1} onClick={() => {
+            setRows(rows.filter((_, i) => i !== index)); select(0); setCopied('')
+          }}>Remove</button>
+        </div>
         <label className="form-field"><span className="field-label">Payout address</span>
           <input className="text-input mono-input" value={row.address} placeholder="G… or C…"
             onChange={e => update({ address: e.target.value.trim() })} />
@@ -128,41 +145,49 @@ export function MerchantBuilder() {
           {field('Per payment · XLM', row.perTx, perTx => update({ perTx }))}
           {field('Daily cap · XLM', row.daily, daily => update({ daily }))}
         </div>
-        <div className="builder-line" role="group" aria-label="Allowed actions">
-          {(['transfer', 'mpp'] as const).map(a => <label key={a}>
-            <input type="checkbox" checked={row.actions.includes(a)} onChange={e =>
-              update({ actions: e.target.checked ? [...row.actions, a] : row.actions.filter(x => x !== a) })} /> {actions[a]}
-          </label>)}
+        <div className="form-field" role="group" aria-label="Allowed actions">
+          <span className="field-label">Allowed actions</span>
+          <div className="action-switches">
+            {(['transfer', 'mpp'] as const).map(a => <label key={a}>
+              <input type="checkbox" checked={row.actions.includes(a)} onChange={e =>
+                update({ actions: e.target.checked ? [...row.actions, a] : row.actions.filter(x => x !== a) })} />
+              <span className="toggle-track" aria-hidden="true" />{actions[a]}
+            </label>)}
+          </div>
         </div>
       </div>
       <div className="builder-stack">
-        <label className="form-field"><span className="field-label">Test action</span>
-          <select className="text-input" value={action} onChange={e => setAction(e.target.value as Action)}>
-            {Object.entries(actions).map(([a, name]) => <option key={a} value={a}>{name}</option>)}
-          </select>
-        </label>
-        <div className="field-grid-2">
+        <div className="test-inputs">
+          <label className="form-field"><span className="field-label">Test action</span>
+            <select className="text-input" value={action} onChange={e => setAction(e.target.value as Action)}>
+              {Object.entries(actions).map(([a, name]) => <option key={a} value={a}>{name}</option>)}
+            </select>
+          </label>
           {field('Payment · XLM', amount, setAmount)}
           {field('Spent today · XLM', spent, spentToday => update({ spentToday }))}
         </div>
+        <ContractCheck key={JSON.stringify([rows, index, amount, action])}
+          merchant={row.address} amount={amount} action={action} local={result?.allowed}
+          draftCaps={config ? caps(config.config) : 'Check draft'}>
+          <CheckRow label="Local MCP guard" allowed={result?.allowed} detail={error || (result?.allowed
+            ? 'Local allow · ' + formatStroopsExact(result.remainingToday!) + ' XLM left today'
+            : 'Local deny · ' + result?.reason)} />
+        </ContractCheck>
       </div>
     </div>
-    <div className="builder-checks">
-      <div className="builder-note"><strong>Draft Shared Caps</strong> · {config ? caps(config.config) : 'Check draft'}</div>
-      <ContractCheck key={JSON.stringify([rows, index, amount, action])}
-        merchant={row.address} amount={amount} action={action} local={result?.allowed}>
-        <output className="builder-result" data-allowed={result?.allowed}>Local MCP guard · {error || (result?.allowed
-          ? 'Local allow · ' + formatStroopsExact(result.remainingToday!) + ' XLM left today'
-          : 'Local deny · ' + result?.reason)}</output>
-      </ContractCheck>
+    <div className="export-bar">
+      <div className="builder-line">
+        <button className="btn btn-charcoal" disabled={!config} onClick={() => copy(json, 'MCP JSON')}><CopyIcon />Copy MCP JSON</button>
+        <button className="btn btn-outline" disabled={!config} onClick={() => copy(cli, 'Soroban CLI')}><CopyIcon />Copy Soroban CLI</button>
+        <span role="status">{copied}</span>
+      </div>
+      <p className="builder-note">Enter spending since UTC midnight. Action filters apply locally.
+        The CLI only simulates. Use an absolute server path if your MCP client starts outside the repo.</p>
     </div>
-    <p className="builder-note">Daily spend since UTC midnight and action filters apply locally.
-      The CLI only simulates. Use an absolute server path if your MCP client starts outside the repo.</p>
-    <div className="builder-line">
-      <button className="btn btn-charcoal" disabled={!config} onClick={() => copy(json, 'MCP JSON')}>Copy MCP JSON</button>
-      <button className="btn btn-outline" disabled={!config} onClick={() => copy(cli, 'Soroban CLI')}>Copy Soroban CLI</button>
-      <span role="status">{copied}</span>
-    </div>
-    {config && <details><summary>Inspect exports</summary><pre>{cli}</pre><pre>{json}</pre></details>}
+    {config && <details>
+      <summary>Inspect exports</summary>
+      <h3>Soroban CLI</h3><pre>{cli}</pre>
+      <h3>MCP JSON</h3><pre>{json}</pre>
+    </details>}
   </section>
 }

@@ -255,16 +255,15 @@ export function App() {
               <OrbitLogoIcon />
               <span>OrbitCap</span>
             </span>
-            <span className="header-divider" aria-hidden="true" />
-            <span className="network-meta">{state.network.network}</span>
+            <span className="preview-chip" role="status" data-live={state.mode !== 'preview' && state.stateKnown !== false}
+              title={state.network.network}>
+              {modeLabel}
+            </span>
             {state.network.ledgerSequence > 0 && (
               <span className="network-meta tabular-val">
                 Ledger #{state.network.ledgerSequence.toLocaleString()}
               </span>
             )}
-            <span className="preview-chip" role="status">
-              {modeLabel}
-            </span>
           </div>
 
           <div className="primary-tablist" role="tablist" aria-label="OrbitCap views">
@@ -297,14 +296,16 @@ export function App() {
             ) : (
               <button
                 type="button"
-                className="btn btn-primary"
+                aria-label="Compare the same payment"
+                className={activeTab === 'arena' ? 'btn btn-primary' : 'btn btn-outline'}
                 onClick={() => {
                   setActiveTab('arena');
                   setBaselineMode(false);
                   setCompareFocusSeq((n) => n + 1);
                 }}
               >
-                Compare the same payment
+                <span className="compare-long">Compare the same payment</span>
+                <span className="compare-short">Compare</span>
               </button>
             )}
           </div>
@@ -313,7 +314,9 @@ export function App() {
 
       <main className="main-container">
         <section className="hero-strip" aria-label="Treasury status summary">
-          <h1 className="hero-headline">A valid signature. A blocked payment.</h1>
+          <h1 className="hero-headline">{activeTab === 'arena'
+            ? <>A valid signature. <span>A blocked payment.</span></>
+            : activeTab === 'policy' ? 'Policy Rules' : 'Audit Feed'}</h1>
 
           <div className="kpi-cluster">
             <div className="kpi-item kpi-budget">

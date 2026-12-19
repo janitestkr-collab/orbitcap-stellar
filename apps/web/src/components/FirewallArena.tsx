@@ -625,8 +625,7 @@ export function FirewallArena({
                 </div>
 
                 <div className="vault-protected-box" role="status">
-                  <div className="vault-protected-eyebrow">Protected corporate vault</div>
-                  <div className="vault-protected-title">Vault balance protected</div>
+                  <div className="vault-protected-title">Corporate vault balance protected</div>
                   <div className="vault-protected-metrics">
                     <span className="vault-protected-balance tabular-val">
                       {formatXlm(state.vaultBalanceXlm)}

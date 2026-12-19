@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process'
 import d from '../deployments/testnet.json' with { type: 'json' }
 import { createMerchantConfig, inspectMppChallenge, previewPayment, simulateMerchant } from '../packages/mcp-guard/index.ts'
 import { quoteChallenge } from '../packages/testnet-rpc/wire.ts'
+import { ledger } from '../examples/mcp-host-ledger/run.ts'
 
 const merchants = [d.merchant, d.agent].map((address, i) =>
   ({ address, perTx: i ? '20' : '10', daily: '30', actions: i ? ['transfer'] : ['mpp'] }))
@@ -18,6 +19,23 @@ test('builder and SDK share per-payee caps, action filters and exact arithmetic'
   assert.equal(simulateMerchant(merchants, d.agent, '20', '10', 'transfer').remainingToday, '0')
   assert.match(simulateMerchant(merchants, d.agent, '20', '11', 'transfer').reason, /Daily/)
   assert.match(simulateMerchant(merchants, d.agent, '20', '0', 'mpp').reason, /Action/)
+})
+
+test('stdio host serializes pending spend by merchant and releases a failed reservation once', async () => {
+  const host = ledger(async ({ merchant, amount, spentToday }) => {
+    const local = simulateMerchant(merchants, merchant, amount, spentToday, merchant === d.agent ? 'transfer' : 'mpp')
+    return { allowed: local.allowed, local }
+  })
+  const reserve = () => host.reserve(d.agent, '20')
+  const [first, second, other] = await Promise.all([reserve(), reserve(), host.reserve(d.merchant, '10')])
+  assert.equal(first.decision.allowed, true)
+  assert.equal(second.spentToday, '20')
+  assert.equal(second.decision.local.reason, 'Daily cap exceeded')
+  assert.equal(second.release, null)
+  assert.equal(other.spentToday, '0')
+  first.release()
+  first.release()
+  assert.equal((await reserve()).spentToday, '0')
 })
 
 test('reject invalid 402, wrong asset and missing daily context before preview', async () => {

@@ -8,6 +8,7 @@
   "scripts": {
     "guard": "node packages/mcp-guard/server.ts",
     "guard:check": "node examples/new-merchant-quickstart/check.ts",
+    "guard:host": "node examples/mcp-host-ledger/run.ts",
     "demo:judge": "node scripts/demo-judge.mjs",
     "verify:proofs": "node scripts/verify-proofs.mjs",
     "demo:signed": "node scripts/demo-signed.mjs",
@@ -17,7 +18,7 @@
     "web:dev": "npm --prefix apps/web run dev",
     "web:build": "npm --prefix apps/web run build",
     "test": "node --test test/witness.test.mjs test/liveness.test.mjs test/history.test.mjs test/refresh.test.mjs test/judge-ui.test.mjs test/chain-evidence.test.mjs test/regression.test.mjs test/guard.test.mjs",
-    "typecheck": "tsc --noEmit --strict --skipLibCheck --module nodenext --target es2023 --allowImportingTsExtensions apps/api/server.ts packages/mcp-guard/server.ts examples/new-merchant-quickstart/check.ts"
+    "typecheck": "tsc --noEmit --strict --skipLibCheck --module nodenext --target es2023 --allowImportingTsExtensions apps/api/server.ts packages/mcp-guard/server.ts examples/new-merchant-quickstart/check.ts examples/mcp-host-ledger/run.ts"
   },
   "dependencies": {
     "@stellar/mpp": "0.7.1",

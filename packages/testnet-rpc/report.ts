@@ -163,7 +163,7 @@ export interface ReportHealth {
   issues: string[]
 }
 
-export const HORIZON_PROOF = 'Live Contract State + Permanent Horizon Tx Proof'
+export const HORIZON_PROOF = 'Live Contract State + Horizon (6 ledger results, 3 saved failure reasons)'
 
 export interface Report extends Check {
   proofSource?: string
@@ -207,7 +207,7 @@ export interface JudgeReceipt {
   ttlLedgers: number | null
   rpcMarginLedgers: number | null
   witnessSha256: string
-  details: '/api/verify-proofs'
+  details: '/api/verify-proofs' | '/api/verify-proofs?source=horizon'
 }
 
 export interface ExpectedPolicyPins {
@@ -492,7 +492,7 @@ export function classify(
   return { level: 'LIVE', verified: true, reason: null }
 }
 
-export function buildJudgeReceipt(report: Report): JudgeReceipt {
+export function buildJudgeReceipt(report: Report, details: JudgeReceipt['details'] = '/api/verify-proofs'): JudgeReceipt {
   const activeKeys = report.dependencies.filter(
     (d) => d.state === 'ok' || d.state === 'soon' || d.state === 'last'
   ).length
@@ -534,7 +534,7 @@ export function buildJudgeReceipt(report: Report): JudgeReceipt {
     ttlLedgers: report.health.minLeft,
     rpcMarginLedgers: report.health.oldestProofMargin,
     witnessSha256: report.witnessSha256,
-    details: '/api/verify-proofs',
+    details,
   }
 }
 

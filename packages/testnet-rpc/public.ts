@@ -196,6 +196,7 @@ export async function publicApi(
         }
       }
       case 'GET /api/judge-receipt': {
+        const details = mode === 'horizon' ? '/api/verify-proofs?source=horizon' : '/api/verify-proofs'
         const startedMs = (baseCtx.now ?? Date.now)()
         try {
           const receiptCtx: RpcContext = {
@@ -203,7 +204,7 @@ export async function publicApi(
             totalBudgetMs: Math.min(baseCtx.totalBudgetMs ?? 8_000, 8_000),
           }
           const report = await verifyProofs({ ctx: receiptCtx, mode, buildCommit })
-          const receipt = buildJudgeReceipt(report)
+          const receipt = buildJudgeReceipt(report, details)
           return json(receipt, httpStatusForReceipt(receipt.level))
         } catch {
           const fallbackReceipt: JudgeReceipt = {
@@ -228,7 +229,7 @@ export async function publicApi(
             ttlLedgers: null,
             rpcMarginLedgers: null,
             witnessSha256: defaultPins.witnessSha256,
-            details: '/api/verify-proofs',
+            details,
           }
           return json(fallbackReceipt, 503)
         }

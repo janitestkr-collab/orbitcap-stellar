@@ -8,6 +8,7 @@ import pins from '../deployments/proof-pins.json' with { type: 'json' }
 import { TESTNET_HORIZON, TESTNET_RPC, address } from '../packages/testnet-rpc/client.ts'
 import { VERIFIER_WASM_HASH, buildKeys } from '../packages/testnet-rpc/liveness.ts'
 import { verifyProofs } from '../packages/testnet-rpc/proofs.ts'
+import { publicApi } from '../packages/testnet-rpc/public.ts'
 import { DEPENDENCY_KEYS, exitCodeForLevel, buildJudgeReceipt, httpStatusForReceipt } from '../packages/testnet-rpc/report.ts'
 import { inspectWire } from '../packages/testnet-rpc/wire.ts'
 import { checkEnvelope, verifyResultSet } from '../packages/testnet-rpc/witness.ts'
@@ -307,7 +308,7 @@ test('H02: Transactions outside RPC window fall back to Horizon + saved witness 
   })
   assert.equal(report.level, 'LIVE')
   assert.equal(report.verified, true)
-  assert.match(report.proofSource, /Horizon/)
+  assert.equal(report.proofSource, 'Live Contract State + Horizon (6 ledger results, 3 saved failure reasons)')
   const receipt = buildJudgeReceipt(report)
   assert.equal(httpStatusForReceipt(receipt.level), 200)
   assert.equal(receipt.savedReasons, 3)
@@ -318,6 +319,16 @@ test('H02: Transactions outside RPC window fall back to Horizon + saved witness 
   assert.ok(report.transactions.every((t) => t.provider === 'horizon' && t.result === 'anchored'))
   assert.ok(report.transactions.filter((t) => t.expectedStatus === 'FAILED').every((t) => t.trace === 'captured'))
   assert.ok(calls.some((c) => c.host === 'horizon' && c.path === '/'))
+})
+
+test('receipt details retain only an explicit Horizon selection', async () => {
+  const { d, wasms } = makeUnitDeployment()
+  const { fetch } = createStubFetch({ d, wasms })
+  for (const query of ['', '?source=horizon']) {
+    const req = new Request('https://console.example/api/judge-receipt' + query)
+    const response = await publicApi(req, d, { ctx: { fetch, now: () => NOW_MS } })
+    assert.equal((await response.json()).details, '/api/verify-proofs' + query)
+  }
 })
 
 test('H03: NOT_FOUND inside RPC retention window is flagged as RPC_GAP -> INCOMPLETE even if Horizon confirms', async () => {

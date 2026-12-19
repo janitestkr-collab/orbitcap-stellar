@@ -51,13 +51,29 @@ A missing result or tool error must stop the payment. Soroban codes cover freeze
 The exported `stellar contract invoke --send=no` simulates a policy change with one shared per-transfer ceiling (the largest specified cap)
 and one 120-ledger budget (the larger of 5 XLM and that ceiling). Individual caps and UTC days exist only in the local guard.
 A new payee still needs authorization on the deployed contract. Neither export changes it.
+Select **Check live contract** to compare the draft with the deployed caps and preview the selected
+transfer on Testnet. MPP uses the same transfer on-chain. Edits clear the result. Treat **Unverified** as a stop.
+
+### Reserve daily spend in the host
+
+Run `npm run guard:host` for a [single-process, in-memory host](examples/mcp-host-ledger/run.ts).
+It starts the real stdio guard and uses read-only Testnet RPC. No keys or transactions are involved.
+The sample starts with 0.20 XLM confirmed and a 0.30 daily cap. It serializes two 0.10 requests for
+the same UTC day and merchant. Only `structuredContent.allowed === true` reserves the first payment.
+The second sees 0.30 including the hold and hits the daily cap. A simulated failure releases the hold,
+leaving 0.20 confirmed. A production host needs durable, atomic accounting across processes.
+
+To try a builder export, save **Copy MCP JSON** as a file and run `npm run guard:host -- path/to/export.json`.
+Include the deployed merchant with direct transfers enabled. The example reads only the rules and seeds
+confirmed spend to leave room for one payment of up to 0.10 XLM. The deployed contract must also allow it.
 
 ### Check the archive path today
 
 Run `npm run verify:proofs -- --horizon --receipt` or append `?source=horizon` to the local
 `/api/verify-proofs` and `/api/judge-receipt` routes. The default switches to Horizon during the final day of RPC retention.
 One RPC clock probe remains after rollover. Each Horizon transaction and ledger header must match the pinned hash, ledger,
-envelope, result, fee and result set. The label **Live Contract State + Permanent Horizon Tx Proof** refers to the pinned records.
+envelope, result, fee and result set. **Live Contract State + Horizon (6 ledger results, 3 saved failure reasons)**
+distinguishes online results from saved diagnostics. The receipt's details link retains an explicit `?source=horizon`.
 Testnet can reset and providers can prune data. A saved witness alone cannot earn a live verdict.
 On Testnet, failure codes may come from saved diagnostics (`savedReasons`) while results are checked online.
 

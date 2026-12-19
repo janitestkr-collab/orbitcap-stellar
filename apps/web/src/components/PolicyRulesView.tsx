@@ -1,3 +1,4 @@
+import { MerchantBuilder } from './MerchantBuilder'
 import { useEffect, useRef, useState } from 'react';
 import type {
   AuditEvent,
@@ -387,6 +388,7 @@ export function PolicyRulesView({
 
   return (
     <section className="policy-layout" aria-label="Policy Rules and Custom Sandbox">
+      <MerchantBuilder />
       <form className="policy-editor-pane" onSubmit={handleSubmitPolicy} noValidate>
         <div className="pane-header">
           <h2 className="pane-title">Edit Spend Policy</h2>

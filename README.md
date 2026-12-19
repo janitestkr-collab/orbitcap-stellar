@@ -10,6 +10,60 @@ An AI agent requests the same `0.10 XLM` payment to the same approved merchant t
 
 ![Same signed payment intent before and after a one-transaction freeze on Stellar Testnet.](docs/screenshots/same-call-1440.png)
 
+## Guard a merchant in one minute
+
+With Node 24.10+ and the repository checked out, run `npm ci` and `npm run guard:check`.
+The [30-line example](examples/new-merchant-quickstart/check.ts) serves a loopback HTTP 402 endpoint
+and checks its challenge twice against live Soroban and a local daily cap. It never sends a payment.
+Import the [TypeScript SDK](packages/mcp-guard/index.ts) directly or launch the read-only
+[stdio server](packages/mcp-guard/server.ts) from an MCP client with the absolute checkout path.
+
+```json
+{
+  "mcpServers": {
+    "orbitcap": {
+      "command": "node",
+      "args": ["/absolute/path/to/orbitcap-stellar/packages/mcp-guard/server.ts"]
+    }
+  }
+}
+```
+
+| Tool | Inputs and decision |
+| --- | --- |
+| `orbitcap_check_policy` | No arguments. Current Testnet freeze, merchants, caps, spend, remaining and ledger. |
+| `orbitcap_preview_payment` | `merchant`, `amount` and optional `method` (default `transfer`). Simulates `preview` or `enforce`. |
+| `orbitcap_verify_freeze_proof` | No arguments. Rechecks six Horizon results and current Soroban state. |
+| `orbitcap_create_merchant_config` | `merchants` array as below. Returns a simulation-only CLI command and MCP client JSON. |
+| `orbitcap_inspect_mpp_challenge` | `status: 402` and raw `wwwAuthenticate`. Checks unexpired Stellar Testnet XLM charges with signedHash and a 16-hex externalId, then previews the transfer. Issuer authentication stays with the merchant. |
+
+```json
+{"merchants":[{"address":"GCIZYDW4BZZ64OIVXWBQTY6SNAZUGMYKGD2WJ2KPR3MXIOEAO2FZAR5H","perTx":"1000000","daily":"3000000","actions":["mpp","transfer"]}]}
+```
+
+**Policy Rules → Multi-Merchant Policy Builder** takes XLM, simulates edits locally, and exports 1–32 unique G or C addresses.
+MCP amounts are integer stroop strings (10,000,000 per XLM). For a web export, replace the relative server path when launching outside the repository.
+Restart the client with the exported `ORBITCAP_MERCHANTS` environment. With rules active, both preview and inspection require
+`spentToday`, the merchant's confirmed UTC-day spend from your own accounting system. Use trusted totals and serialize reservations in the payment host.
+The guard is stateless. Direct transfers and MPP charges are separate local permissions. Check `allowed === true` for the combined verdict.
+A missing result or tool error must stop the payment. Soroban codes cover freeze (#4101), payee (#4102), amount (#4103), rolling spend (#4104) and method (#4105).
+
+The exported `stellar contract invoke --send=no` simulates a policy change with one shared per-transfer ceiling (the largest specified cap)
+and one 120-ledger budget (the larger of 5 XLM and that ceiling). Individual caps and UTC days exist only in the local guard.
+A new payee still needs authorization on the deployed contract. Neither export changes it.
+
+### Check the archive path today
+
+Run `npm run verify:proofs -- --horizon --receipt` or append `?source=horizon` to the local
+`/api/verify-proofs` and `/api/judge-receipt` routes. The default switches to Horizon during the final day of RPC retention.
+One RPC clock probe remains after rollover. Each Horizon transaction and ledger header must match the pinned hash, ledger,
+envelope, result, fee and result set. The label **Live Contract State + Permanent Horizon Tx Proof** refers to the pinned records.
+Testnet can reset and providers can prune data. A saved witness alone cannot earn a live verdict.
+On Testnet, failure codes may come from saved diagnostics (`savedReasons`) while results are checked online.
+
+For UI verification run `npm --prefix apps/web ci`, `npm run web:build`, then `node scripts/check-builder.mjs`
+with `CHROME` set to your Chrome executable. This exercises the mobile and desktop console and captures both clipboard API payloads.
+
 ## One-Line Public Check & Independent CLI Verification
 
 Check the public Worker's live verification receipt (HTTP `200` only for `LIVE`; `409` for `AT_RISK`, `ARCHIVE`, or `CONFLICT`; `503` for `OFFLINE` or `INCOMPLETE`; `--max-time 10` is a client timeout target, not a latency guarantee):
@@ -33,9 +87,9 @@ npm run demo:judge
 
 | Level | Meaning | CLI Exit | `/api/judge-receipt` HTTP |
 | --- | --- | ---: | ---: |
-| `LIVE` | All 12 dependency keys, 4 contracts, live policy, 6 hot RPC proofs, and TTL/retention margins verified | `0` | `200` |
-| `AT_RISK` | All 6 hot RPC proofs and live state match, but contract TTL or RPC retention margin is due for refresh | `2` | `409` |
-| `ARCHIVE` | Live contracts/policy valid; older proofs aged out of RPC history, ledger results rechecked on Horizon + saved RPC diagnostics | `2` | `409` |
+| `LIVE` | All 12 dependency keys, 4 contracts, live policy, 6 RPC or Horizon results, and applicable retention and contract lifetime checks verified | `0` | `200` |
+| `AT_RISK` | All 6 results and live state match, but contract TTL or RPC retention margin is due for refresh | `2` | `409` |
+| `ARCHIVE` | Mixed RPC and Horizon coverage during transition | `2` | `409` |
 | `OFFLINE` | Offline mode or both providers unreachable; pinned witness bundle passed all local XDR, signature, and result-set checks | `3` | `503` |
 | `INCOMPLETE` | Missing data, stale clock, `RPC_GAP`, ledger drift, restore needed, or deadline exceeded | `1` | `503` |
 | `CONFLICT` | Contradiction, wrong network, pin mismatch, invalid signature, or tampered XDR | `1` | `409` |

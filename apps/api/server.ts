@@ -118,7 +118,7 @@ export async function start(port=8787,opts:StartOptions={}) {
           init.duplex='half'
         }
         const buildCommit=resolveBuildCommit(process.env.ORBITCAP_BUILD_COMMIT??null)
-        const out=await publicApi(new Request('http://127.0.0.1'+pathname,init),d,{rpcUrl,buildCommit})
+        const out=await publicApi(new Request('http://127.0.0.1'+pathname+new URL(req.url??'/',base).search,init),d,{rpcUrl,buildCommit})
         res.writeHead(out.status,Object.fromEntries(out.headers))
         return res.end(await out.text())
       }

@@ -252,7 +252,7 @@ const missingTx = (hash) => ({
   txHash: hash,
 })
 
-test('Proof bundle checks 12 keys, bytecode digest, native SAC, exact bucket expiry and all six RPC lookups', async () => {
+test('Proof bundle checks 12 keys, bytecode digest, native SAC, exact bucket expiry and the archive clock probe', async () => {
   await both(
     (method, params) => {
       if (method === 'getNetwork') return { passphrase: Networks.TESTNET, protocolVersion: 30 }
@@ -286,8 +286,9 @@ test('Proof bundle checks 12 keys, bytecode digest, native SAC, exact bucket exp
       assert.ok(bundle.transactions.every((t) => !t.verified))
       assert.deepEqual(
         calls.filter((c) => c.method === 'getTransaction').map((c) => c.params.hash).sort(),
-        Object.values(deployment.proofs).map((p) => p.hash).sort()
+        [deployment.proofs.allowed.hash]
       )
+      assert.ok(calls.some(c => c.host === 'horizon' && c.path === '/'))
       assert.equal(calls.find((c) => c.method === 'getLedgerEntries').params.keys.length, 12)
     }
   )

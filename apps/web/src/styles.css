@@ -2965,3 +2965,19 @@ a {
     opacity: 0.8;
   }
 }
+
+.merchant-builder { grid-column: 1 / -1; min-width: 0; overflow-wrap: anywhere; }
+.builder-line { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; font-size: 14px; }
+.builder-line:first-child { justify-content: space-between; }
+.builder-line select { flex: 1 1 200px; }
+.builder-stack { display: grid; gap: 14px; min-width: 0; align-content: start; }
+.merchant-builder :is(input, select, label) { min-width: 0; }
+.builder-result { color: var(--crimson); font-weight: 600; font-size: 14px; }
+.builder-result[data-allowed=true] { color: var(--green); }
+.builder-note, .merchant-builder details { color: var(--ink-muted); line-height: 1.55; font-size: 14px; }
+.merchant-builder summary { cursor: pointer; }
+.merchant-builder pre { white-space: pre-wrap; padding: 12px; background: var(--canvas-soft); font: 12px/1.6 var(--font-mono); }
+@media (max-width: 760px) {
+  .merchant-builder > .field-grid-2 { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+  .merchant-builder { padding: 16px; }
+}

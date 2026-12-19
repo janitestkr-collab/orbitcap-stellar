@@ -20,7 +20,7 @@ import {
   type RawGetNetworkResponse,
   type RpcContext,
 } from './client.ts'
-import { resolveProof, type HorizonRootState } from './history.ts'
+import { resolveProof, resolveHorizon, type HorizonRootState } from './history.ts'
 import {
   MAX_LEDGER_DRIFT,
   VERIFIER_WASM_HASH,
@@ -32,6 +32,7 @@ import {
   type TxWindowBound,
 } from './liveness.ts'
 import {
+  HORIZON_PROOF,
   PROOF_KEYS,
   classify,
   computeTargetAt,
@@ -55,7 +56,7 @@ export interface VerifyProofsOptions {
   deployment?: DeploymentWithProofs & DeploymentWithHashes
   pins?: ProofPins
   witness?: Uint8Array | string | WitnessBundle
-  mode?: 'auto' | 'rpc-only' | 'offline'
+  mode?: 'auto' | 'rpc-only' | 'horizon' | 'offline'
   buildCommit?: string | null
 }
 
@@ -306,6 +307,24 @@ export async function verifyProofs(
     if (!issues.includes(wIssue)) issues.push(wIssue)
   }
 
+  // Cover the last day of hot history and a partially rolled window too.
+  // Only replace successful checks. Preserve every RPC contradiction and gap.
+  if (mode === 'auto' && win.window?.secondsPerLedger &&
+      win.window.margin * win.window.secondsPerLedger <= 86400) {
+    for (let i = 0; i < transactions.length; i += 3) {
+      await Promise.all(transactions.slice(i, i + 3).map(async (tx, j) => {
+        if (!tx.verified || tx.provider !== 'rpc') return
+        const outcome = await resolveHorizon(tx.key, ctx, {
+          d, pins, witnessRow: witnessCheck.rows.get(tx.key) ?? null,
+          witnessOk: witnessCheck.ok, rpcHealth, horizonState, mode,
+        }, null, 'HORIZON_CHECK')
+        transactions[i + j] = outcome.row
+        rootBytesByKey.set(tx.key, outcome.rootXdrBytes ?? null)
+        if (outcome.issue && !issues.includes(outcome.issue)) issues.push(outcome.issue)
+      }))
+    }
+  }
+
   // If rpcHealth existed but no close time was returned by getTransaction (e.g. RPC outage or partial),
   // fall back to getLatestLedger for freshness if budget permits. NEVER promote unknown close time to fresh!
   let freshness = win.freshness
@@ -411,7 +430,7 @@ export async function verifyProofs(
         if (Number.isFinite(ms)) candidates.push(ms)
       }
     }
-    if (win.window?.edgeAt) {
+    if (win.window?.edgeAt && transactions.some(t => t.provider === 'rpc')) {
       const ms = Date.parse(win.window.edgeAt)
       if (Number.isFinite(ms)) candidates.push(ms)
     }
@@ -473,5 +492,7 @@ export async function verifyProofs(
   }
 
   const verdict = classify(baseReport, nowFn())
-  return { ...baseReport, ...verdict }
+  const proofSource = verdict.verified && transactions.every(t => t.provider === 'horizon')
+    ? HORIZON_PROOF : undefined
+  return { ...baseReport, ...verdict, proofSource }
 }

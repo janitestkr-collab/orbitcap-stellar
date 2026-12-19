@@ -92,7 +92,7 @@ function levelBannerText(proof: Report, stale: boolean): string {
   if (stale) return 'Stale · recheck';
   switch (proof.level) {
     case 'LIVE':
-      return 'Checked now';
+      return proof.proofSource ?? 'Checked now';
     case 'AT_RISK':
       return 'Checks match · refresh due';
     case 'ARCHIVE':
@@ -275,7 +275,7 @@ function ProofResults({
         ))}
       </ul>
 
-      <h3>Recorded transactions ({stale ? 0 : transactions.filter((t) => t.verified).length}/6 hot RPC{stale ? ' · stale' : ''})</h3>
+      <h3>Recorded transactions ({stale ? 0 : transactions.filter((t) => t.verified).length}/6 checked{stale ? ' · stale' : ''})</h3>
       <ul className="proof-tx-list">
         {transactions.map((tx) => {
           const isPayment = tx.key === 'allowed' || tx.key === 'rogue' || tx.key === 'over' || tx.key === 'postFreeze';

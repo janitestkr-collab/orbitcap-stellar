@@ -163,7 +163,10 @@ export interface ReportHealth {
   issues: string[]
 }
 
+export const HORIZON_PROOF = 'Live Contract State + Permanent Horizon Tx Proof'
+
 export interface Report extends Check {
+  proofSource?: string
   schema: 'orbitcap.proofs/v2'
   network: 'testnet'
   buildCommit: string | null
@@ -182,6 +185,7 @@ export interface Report extends Check {
 }
 
 export interface JudgeReceipt {
+  proofSource?: string
   schema: 'orbitcap.judge/v1'
   network: 'testnet'
   manifestId: string
@@ -426,16 +430,20 @@ export function classify(
 
   // Check transaction coverage: every row must be either hot RPC verified or legitimately archived on Horizon.
   const hasIncompleteTx = report.transactions.some((t) => {
-    if (t.verified) return false
+    if (t.provider === 'rpc') return !t.verified
     const validArchiveRow =
-      t.provider === 'horizon' &&
+      t.provider === 'horizon' && t.verified &&
       t.result === 'anchored' &&
+      t.observedHash === t.hash && t.envelopeHash === t.hash && isHex64(t.headerHash) &&
+      t.ledger === t.expectedLedger && t.status === t.expectedStatus && t.code === t.expectedCode &&
+      report.health.horizon !== null && t.expectedLedger >= report.health.horizon.oldest &&
+      t.expectedLedger <= report.health.horizon.latest &&
       t.cfoSignature === true &&
       (!isPaymentKey(t.key) || t.agentSignature === true) &&
       (isSuccessKey(t.key)
-        ? t.event === 'anchored' || t.event === 'captured'
+        ? t.event === 'anchored'
         : t.trace === 'live' || t.trace === 'captured') &&
-      t.cause === 'OUTSIDE_RPC_HISTORY'
+      (t.cause === 'OUTSIDE_RPC_HISTORY' || t.cause === 'HORIZON_CHECK')
     return !validArchiveRow
   })
 
@@ -449,7 +457,8 @@ export function classify(
 
   // 4. ARCHIVE: at least one transaction is outside RPC history and verified via Horizon + saved diagnostics.
   const anyArchived = report.transactions.some((t) => t.provider === 'horizon')
-  if (anyArchived) {
+  const allAnchored = report.transactions.every(t => t.provider === 'horizon')
+  if (anyArchived && !allAnchored) {
     return {
       level: 'ARCHIVE',
       verified: false,
@@ -471,7 +480,7 @@ export function classify(
     rpcInfo.margin < 0 ||
     (retentionSecondsLeft !== null && retentionSecondsLeft <= 86_400)
 
-  if (hasTtlRisk || hasRetentionRisk) {
+  if (hasTtlRisk || (!allAnchored && hasRetentionRisk)) {
     return {
       level: 'AT_RISK',
       verified: false,
@@ -479,7 +488,7 @@ export function classify(
     }
   }
 
-  // 6. LIVE: all dependencies, simulations, 6 live RPC proofs, witness checks, and TTL/retention margins satisfied.
+  // LIVE requires current state and six independently checked results. Trace provenance stays per row.
   return { level: 'LIVE', verified: true, reason: null }
 }
 
@@ -505,6 +514,7 @@ export function buildJudgeReceipt(report: Report): JudgeReceipt {
   return {
     schema: 'orbitcap.judge/v1',
     network: report.network,
+    proofSource: report.proofSource,
     manifestId: report.manifestId,
     buildCommit: report.buildCommit,
     level: report.level,
@@ -745,19 +755,19 @@ export function assertReport(
     }
     if (t.verified) {
       if (
-        t.provider !== 'rpc' ||
+        (t.provider !== 'rpc' && t.provider !== 'horizon') ||
         t.observedHash !== t.hash ||
         t.envelopeHash !== t.hash ||
         t.headerHash === null ||
         t.ledger !== t.expectedLedger ||
         t.status !== t.expectedStatus ||
         t.code !== t.expectedCode ||
-        t.result !== 'live' ||
+        t.result !== (t.provider === 'rpc' ? 'live' : 'anchored') ||
         t.cfoSignature !== true ||
         (isPaymentKey(t.key) && t.agentSignature !== true) ||
-        (isSuccessKey(t.key) ? t.event !== 'live' : t.trace !== 'live')
+        (t.provider === 'rpc' && (isSuccessKey(t.key) ? t.event !== 'live' : t.trace !== 'live'))
       ) {
-        failReport(`Tx ${t.key} marked verified without complete live RPC evidence`)
+        failReport(`Tx ${t.key} marked verified without complete ledger evidence`)
       }
     }
     if (t.provider === 'saved' && t.observedHash !== null) {
@@ -1011,7 +1021,7 @@ export function assertReport(
         if (Number.isFinite(ms)) candidates.push(ms)
       }
     }
-    if (h.rpc?.edgeAt) {
+    if (h.rpc?.edgeAt && (r.transactions as TxRow[]).some(t => t.provider === 'rpc')) {
       const ms = Date.parse(h.rpc.edgeAt)
       if (Number.isFinite(ms)) candidates.push(ms)
     }
@@ -1049,6 +1059,9 @@ export function assertReport(
   }
 
   const report = r as unknown as Report
+
+  const horizonVerified = report.verified && report.transactions.every(t => t.provider === 'horizon')
+  if (report.proofSource !== (horizonVerified ? HORIZON_PROOF : undefined)) failReport('Source mismatch')
 
   // Check sameRoot invariant
   const allowedRow = report.transactions.find((t) => t.key === 'allowed')!

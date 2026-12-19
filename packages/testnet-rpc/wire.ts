@@ -85,7 +85,7 @@ export async function inspectWire(
   return {
     source: 'recorded-payment',
     manifestId: pins.manifestId,
-    verified: Boolean(tx.verified && tx.invocation?.authEntry),
+    verified: Boolean(tx.provider === 'rpc' && tx.verified && tx.invocation?.authEntry),
     reason: tx.reason,
     provider: tx.provider,
     result: tx.result,

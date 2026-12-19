@@ -174,7 +174,8 @@ export async function publicApi(
     totalBudgetMs: opts.ctx?.totalBudgetMs,
   }
 
-  const { pathname } = new URL(request.url)
+  const { pathname, searchParams } = new URL(request.url)
+  const mode = searchParams.get('source') === 'horizon' ? 'horizon' : 'auto'
   const route = request.method + ' ' + pathname
   try {
     switch (route) {
@@ -189,7 +190,7 @@ export async function publicApi(
       case 'GET /api/verify-proofs': {
         try {
           // Public route always uses the server's pinned published deployment & witness.
-          return json(await verifyProofs({ ctx: baseCtx, buildCommit }))
+          return json(await verifyProofs({ ctx: baseCtx, mode, buildCommit }))
         } catch {
           return json({ error: 'VERIFY_UNAVAILABLE' }, 502)
         }
@@ -201,7 +202,7 @@ export async function publicApi(
             ...baseCtx,
             totalBudgetMs: Math.min(baseCtx.totalBudgetMs ?? 8_000, 8_000),
           }
-          const report = await verifyProofs({ ctx: receiptCtx, buildCommit })
+          const report = await verifyProofs({ ctx: receiptCtx, mode, buildCommit })
           const receipt = buildJudgeReceipt(report)
           return json(receipt, httpStatusForReceipt(receipt.level))
         } catch {

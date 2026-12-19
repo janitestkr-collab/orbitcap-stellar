@@ -8,6 +8,7 @@ export function parseVerifyArgs(argv) {
   let json = false
   let receipt = false
   let rpcOnly = false
+  let horizon = false
   let offlineFile = null
 
   for (let i = 0; i < argv.length; i++) {
@@ -18,6 +19,9 @@ export function parseVerifyArgs(argv) {
     } else if (arg === '--receipt') {
       if (receipt) return { error: 'Duplicate --receipt flag' }
       receipt = true
+    } else if (arg === '--horizon') {
+      if (horizon) return { error: 'Duplicate --horizon flag' }
+      horizon = true
     } else if (arg === '--rpc-only') {
       if (rpcOnly) return { error: 'Duplicate --rpc-only flag' }
       rpcOnly = true
@@ -34,7 +38,8 @@ export function parseVerifyArgs(argv) {
   if (json && receipt) return { error: '--json and --receipt are mutually exclusive' }
   if (rpcOnly && offlineFile !== null) return { error: '--rpc-only and --offline are mutually exclusive' }
 
-  return { json, receipt, rpcOnly, offlineFile, error: null }
+  if (horizon && (rpcOnly || offlineFile)) return { error: 'Choose one verification mode' }
+  return { json, receipt, rpcOnly, horizon, offlineFile, error: null }
 }
 
 export async function runVerifyCli(argv = process.argv.slice(2)) {
@@ -54,7 +59,7 @@ export async function runVerifyCli(argv = process.argv.slice(2)) {
     }
   }
 
-  const mode = parsed.offlineFile !== null ? 'offline' : parsed.rpcOnly ? 'rpc-only' : 'auto'
+  const mode = parsed.offlineFile !== null ? 'offline' : parsed.rpcOnly ? 'rpc-only' : parsed.horizon ? 'horizon' : 'auto'
   const report = await verifyProofs({
     mode,
     witness: witnessBytes,
@@ -66,6 +71,7 @@ export async function runVerifyCli(argv = process.argv.slice(2)) {
   } else if (parsed.receipt) {
     process.stdout.write(JSON.stringify(buildJudgeReceipt(report), null, 2) + '\n')
   } else {
+    if (report.proofSource) console.log(report.proofSource)
     const mark = (check) => (check.verified ? 'PASS' : 'CHECK')
     console.log(
       `OrbitCap • Stellar Testnet • level=${report.level} • manifest=${report.manifestId} • ledger=${report.ledger ?? 'unavailable'} • ${report.checkedAt}`

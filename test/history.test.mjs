@@ -8,7 +8,7 @@ import pins from '../deployments/proof-pins.json' with { type: 'json' }
 import { TESTNET_HORIZON, TESTNET_RPC, address } from '../packages/testnet-rpc/client.ts'
 import { VERIFIER_WASM_HASH, buildKeys } from '../packages/testnet-rpc/liveness.ts'
 import { verifyProofs } from '../packages/testnet-rpc/proofs.ts'
-import { DEPENDENCY_KEYS, exitCodeForLevel } from '../packages/testnet-rpc/report.ts'
+import { DEPENDENCY_KEYS, exitCodeForLevel, buildJudgeReceipt, httpStatusForReceipt } from '../packages/testnet-rpc/report.ts'
 import { inspectWire } from '../packages/testnet-rpc/wire.ts'
 import { checkEnvelope, verifyResultSet } from '../packages/testnet-rpc/witness.ts'
 
@@ -284,7 +284,7 @@ test('H01: All hot RPC data matching with safe TTL and retention -> LIVE / exit 
   assert.equal(calls.filter((c) => c.host === 'horizon').length, 0)
 })
 
-test('H02: Transactions outside RPC window fall back to Horizon + saved witness -> ARCHIVE / exit 2, never uses fee_meta_xdr', async () => {
+test('H02: Transactions outside RPC window fall back to Horizon + saved witness -> LIVE / exit 0, never uses fee_meta_xdr', async () => {
   const { d, wasms } = makeUnitDeployment()
   const { fetch, calls } = createStubFetch({
     d,
@@ -305,9 +305,16 @@ test('H02: Transactions outside RPC window fall back to Horizon + saved witness 
     witness: rawWitnessBytes,
     ctx: { fetch, now: () => NOW_MS },
   })
-  assert.equal(report.level, 'ARCHIVE')
-  assert.equal(report.verified, false)
-  assert.equal(exitCodeForLevel(report.level), 2)
+  assert.equal(report.level, 'LIVE')
+  assert.equal(report.verified, true)
+  assert.match(report.proofSource, /Horizon/)
+  const receipt = buildJudgeReceipt(report)
+  assert.equal(httpStatusForReceipt(receipt.level), 200)
+  assert.equal(receipt.savedReasons, 3)
+  assert.equal(receipt.ledgerResults, 6)
+  assert.ok(report.transactions.every(t => t.verified && t.observedHash === t.hash))
+  assert.equal(exitCodeForLevel(report.level), 0)
+  assert.equal(calls.filter(c => c.method === 'getTransaction').length, 1)
   assert.ok(report.transactions.every((t) => t.provider === 'horizon' && t.result === 'anchored'))
   assert.ok(report.transactions.filter((t) => t.expectedStatus === 'FAILED').every((t) => t.trace === 'captured'))
   assert.ok(calls.some((c) => c.host === 'horizon' && c.path === '/'))

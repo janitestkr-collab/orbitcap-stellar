@@ -46,7 +46,7 @@ export interface ResolveInputs {
   witnessOk: boolean
   rpcHealth: RawGetHealthResponse | null
   horizonState: HorizonRootState
-  mode: 'auto' | 'rpc-only' | 'offline'
+  mode: 'auto' | 'rpc-only' | 'horizon' | 'offline'
 }
 
 export interface ResolveOutcome {
@@ -168,7 +168,6 @@ export async function resolveProof(
   const expectedCode = EXPECTED_CODES[key]
   const expectedStatus = expectedCode === null ? 'SUCCESS' : 'FAILED'
   const success = expectedCode === null
-  const pin = pins.headers.find((h) => h.key === key) ?? null
   const base = makeBaseRow(key, d)
 
   // Offline mode: strictly zero network calls!
@@ -194,6 +193,13 @@ export async function resolveProof(
     }
   }
 
+  // One RPC response supplies both window timestamps for TTL/freshness.
+  // After rollover skip five redundant lookups, but never hide an in-window RPC gap.
+  const outside = proof.ledger < (rpcHealth?.oldestLedger ?? 0)
+  const direct = mode === 'horizon' || (mode === 'auto' && outside)
+  if (direct && key !== 'allowed') {
+    return resolveHorizon(key, ctx, inputs, null, outside ? 'OUTSIDE_RPC_HISTORY' : 'HORIZON_CHECK')
+  }
   // Tier 1: Hot RPC getTransaction
   let rpcTx: Record<string, unknown> | null = null
   let rpcError: TransportError | null = null
@@ -211,6 +217,10 @@ export async function resolveProof(
         latestLedgerCloseTime: (rpcTx.latestLedgerCloseTime as string | number | undefined) ?? null,
       }
     : null
+
+  if (mode === 'horizon') {
+    return resolveHorizon(key, ctx, inputs, txBound, 'HORIZON_CHECK')
+  }
 
   let fallbackCause: string | null = null
 
@@ -642,6 +652,20 @@ export async function resolveProof(
     }
   }
 
+  return resolveHorizon(key, ctx, inputs, txBound, fallbackCause)
+}
+
+export async function resolveHorizon(
+  key: Key, ctx: RpcContext, inputs: ResolveInputs, txBound: TxWindowBound | null,
+  fallbackCause: string | null
+): Promise<ResolveOutcome> {
+  const { d, pins, witnessRow, witnessOk, horizonState } = inputs
+  const proof = d.proofs[key]
+  const success = isSuccessKey(key)
+  const expectedStatus = success ? 'SUCCESS' : 'FAILED'
+  const pin = pins.headers.find((h) => h.key === key)
+  const base = makeBaseRow(key, d)
+  const rpcError = fallbackCause === 'RPC_UNAVAILABLE'
   // Tier 2: Horizon fallback
   const hRoot = await ensureHorizonRoot(ctx, horizonState)
   if (hRoot.conflict) {
@@ -729,6 +753,7 @@ export async function resolveProof(
   const lHeaderXdr = typeof hLedger.header_xdr === 'string' ? hLedger.header_xdr : null
 
   if (
+    !hRoot.window || proof.ledger < hRoot.window.oldest || proof.ledger > hRoot.window.latest ||
     hHash !== proof.hash ||
     hLedgerSeq !== proof.ledger ||
     hSuccessful !== success ||
@@ -885,6 +910,7 @@ export async function resolveProof(
     }
   }
 
+  const verified = fallbackCause === 'OUTSIDE_RPC_HISTORY' || fallbackCause === 'HORIZON_CHECK'
   const rowReason =
     fallbackCause === 'OUTSIDE_RPC_HISTORY'
       ? 'Outside RPC history · result rechecked on Horizon · trace from saved RPC witness'
@@ -910,8 +936,8 @@ export async function resolveProof(
       invocation: witnessRow.call.invocation,
       feeStroops: hFeeCharged,
       txResultIndex: rsetCheck.txResultIndex,
-      verified: false,
-      reason: rowReason,
+      verified,
+      reason: verified ? null : rowReason,
     },
     txBound,
     issue: fallbackCause === 'RPC_GAP' ? 'RPC_GAP' : null,
